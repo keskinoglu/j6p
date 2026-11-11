@@ -14,13 +14,13 @@ repos:
     hooks:
       - id: check-sensitive-data
         name: check for IBANs, US bank numbers, and personal terms
-        entry: python hooks/check_sensitive_data.py
+        entry: python -m hooks.check_sensitive_data
         language: python
         types: [text]
         exclude: ^uv\.lock$
       - id: check-sensitive-data-history
         name: check git history for IBANs, US bank numbers, and personal terms
-        entry: python hooks/check_sensitive_data.py --history
+        entry: python -m hooks.check_sensitive_data --history
         args: [":(exclude)uv.lock"]
         language: python
         pass_filenames: false
