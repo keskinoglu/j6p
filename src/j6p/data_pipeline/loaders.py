@@ -1,11 +1,12 @@
 """Loaders: the final ETL stage — return the annotated frame, optionally persist it.
 
-A loader is the `loader` of a `LeafETL`/`NodeETL` (see `j6p.etl`). Every loader
-returns the annotated frame so the pipeline continues; `parquet_writer` also persists
-the inner lazy frame as a side effect, `return_only` does not.
+A loader is the `loader` of a `LeafETL`/`NodeETL` (see `j6p.data_pipeline.etl`).
+Every loader returns the annotated frame so the pipeline continues;
+`parquet_writer` also persists the inner lazy frame as a side effect,
+`return_only` does not.
 
-Each factory returns a closure named `loader` — uniform with `j6p.extractors`
-/ `j6p.transformers`.
+Each factory returns a closure named `loader` — uniform with
+`j6p.data_pipeline.extractors` / `j6p.data_pipeline.transformers`.
 """
 
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 import polars as pl
 import polars.selectors as cs
 
-from j6p.datatypes import AnnotatedLazyFrame, Loader
+from .datatypes import AnnotatedLazyFrame, Loader
 
 
 def return_only() -> Loader:

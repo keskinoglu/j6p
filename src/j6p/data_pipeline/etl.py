@@ -2,7 +2,7 @@
 
 Each `ETL` is one node in the tree and runs an ETL — extract, transform, load
 — always returning an annotated lazy frame (the load step may be a no-op; see
-`j6p.loaders.return_only`).
+`j6p.data_pipeline.loaders.return_only`).
 
 - `LeafETL` is a **leaf node**: it extracts from a single source (an
   `Extractor`) and applies a 1 -> 1 `Transformer`.
@@ -19,7 +19,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
-from j6p.datatypes import (
+from .datatypes import (
     AnnotatedDataFrame,
     AnnotatedLazyFrame,
     Extractor,
