@@ -15,7 +15,7 @@ from j6p.common_transformations import (
 )
 from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Loader
-from j6p.data_pipeline.extractors import json_reader
+from j6p.data_pipeline.extractors import csv_reader, json_reader
 from j6p.data_pipeline.loaders import return_only
 from j6p.data_pipeline.transformers import stack
 from j6p.schwab_statements_pdf import build_schwab_banking_statement_pdf_reader
@@ -29,14 +29,45 @@ def build_schwab_banking_json_etl(path: Path, *, loader: Loader) -> ETL:
     )
 
 
+def build_schwab_banking_csv_etl(path: Path, *, loader: Loader) -> ETL:
+    return ETL(
+        extractors={"schwab_export": csv_reader(path)},
+        transformer=transform_schwab_banking_csv,
+        loader=loader,
+    )
+
+
 def transform_schwab_banking_json(
     schwab_export: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
-    source_path = schwab_export.annotations["source_path"]
-
     posted_transactions = _extract_records_under_key(
         schwab_export.lazy_frame, key="PostedTransactions"
     )
+    cleaned_transactions = _clean_posted_transactions(
+        posted_transactions, source_path=schwab_export.annotations["source_path"]
+    )
+    return AnnotatedLazyFrame(
+        lazy_frame=cleaned_transactions, annotations=schwab_export.annotations
+    )
+
+
+def transform_schwab_banking_csv(
+    schwab_export: AnnotatedLazyFrame,
+) -> AnnotatedLazyFrame:
+    posted_transactions = schwab_export.lazy_frame.filter(
+        pl.col("Status") == "Posted"
+    ).drop("Status")
+    cleaned_transactions = _clean_posted_transactions(
+        posted_transactions, source_path=schwab_export.annotations["source_path"]
+    )
+    return AnnotatedLazyFrame(
+        lazy_frame=cleaned_transactions, annotations=schwab_export.annotations
+    )
+
+
+def _clean_posted_transactions(
+    posted_transactions: pl.LazyFrame, source_path: Path
+) -> pl.LazyFrame:
     lazy_frame_with_consistent_column_names = rename_columns(
         posted_transactions,
         old_to_new_column_names={
@@ -67,20 +98,23 @@ def transform_schwab_banking_json(
     )
     lazy_frame_with_reordered_columns = reorder_columns(
         lazy_frame_with_integer_check_number,
-        column_names_left_to_right=["Posting Date", "Account"],
+        column_names_left_to_right=[
+            "Posting Date",
+            "Account",
+            "Check Number",
+            "Description",
+            "Balance (USD)",
+            "Withdrawal (USD)",
+            "Deposit (USD)",
+            "Type",
+        ],
     )
     lazy_frame_with_positions = number_entries_within_day(
         lazy_frame_with_reordered_columns,
         date_column="Posting Date",
         newest_first=True,
     )
-    lazy_frame_with_occurrences = number_repeated_rows(lazy_frame_with_positions)
-
-    transformed_annotated_lazy_frame = AnnotatedLazyFrame(
-        lazy_frame=lazy_frame_with_occurrences,
-        annotations=schwab_export.annotations,
-    )
-    return transformed_annotated_lazy_frame
+    return number_repeated_rows(lazy_frame_with_positions)
 
 
 def _extract_records_under_key(lazy_frame: pl.LazyFrame, key: str) -> pl.LazyFrame:
@@ -98,21 +132,20 @@ def _add_new_schwab_account_column_from_filename(
 def build_schwab_banking_statements_etl(paths: list[Path], *, loader: Loader) -> ETL:
     return ETL(
         extractors={
-            path.name: build_schwab_banking_statement_etl(path, loader=return_only())
-            for path in paths
+            path.name: _build_schwab_banking_statement_etl(path) for path in paths
         },
         transformer=stack(),
         loader=loader,
     )
 
 
-def build_schwab_banking_statement_etl(path: Path, *, loader: Loader) -> ETL:
+def _build_schwab_banking_statement_etl(path: Path) -> ETL:
     return ETL(
         extractors={
             "schwab_statement": build_schwab_banking_statement_pdf_reader(path)
         },
         transformer=transform_schwab_banking_statement,
-        loader=loader,
+        loader=return_only(),
     )
 
 
