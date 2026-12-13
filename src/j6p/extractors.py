@@ -6,7 +6,6 @@ they are grouped by source below; generic format readers live in
 `j6p.data_pipeline.extractors`.
 """
 
-import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,39 +17,6 @@ import pymupdf
 from j6p.data_pipeline.datatypes import AnnotatedLazyFrame, Extractor
 
 # ---- Schwab ----
-
-
-def schwab_json_reader(
-    path: str | Path, *, key_containing_records: str | None = None
-) -> Extractor:
-    """Return a reader for a Schwab banking/investment transaction JSON file.
-
-    Schwab transaction exports are a JSON object with the records nested under
-    a key (e.g. "BrokerageTransactions" for investment, "PostedTransactions"
-    for banking).
-
-    Args:
-        path: Path to the Schwab JSON file.
-        key_containing_records: The key whose value is the list of transaction
-            records. When None, the file must be a bare JSON array.
-    """
-    p = Path(path)
-
-    def extractor() -> AnnotatedLazyFrame:
-        if key_containing_records is None:
-            lazy_frame = pl.read_json(p).lazy()
-        else:
-            with open(p) as f:
-                data = json.load(f)
-            lazy_frame = pl.DataFrame(data[key_containing_records]).lazy()
-
-        annotations = {"source_path": p}
-        annotated_lazy_frame = AnnotatedLazyFrame(
-            lazy_frame=lazy_frame, annotations=annotations
-        )
-        return annotated_lazy_frame
-
-    return extractor
 
 
 _SCHWAB_BANKING_JSON_COLUMN_ORDER = [

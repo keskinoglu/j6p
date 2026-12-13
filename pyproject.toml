@@ -22,6 +22,7 @@ dev = [
     "pyarrow>=24.0.0",
     "pre-commit>=4.7.0",
     "pymupdf>=1.28.2,<2",
+    "python-dotenv>=1.2.4",
 ]
 
 [tool.ruff]
