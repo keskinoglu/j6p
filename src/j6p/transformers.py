@@ -3,7 +3,7 @@
 Two kinds live here, split by section:
 
 - **1 -> 1** transformers (`Transformer`): AnnotatedLazyFrame -> AnnotatedLazyFrame.
-  Used as a `LeafETL.transformer` (see `j6p.etl`).
+  Used as a `LeafETL.transformer` (see `j6p.data_pipeline.etl`).
 - **N -> 1** fusion transformers (`Fuser`): a list of AnnotatedLazyFrames -> one
   AnnotatedLazyFrame — i.e. how multiple annotated lazy frames are joined. Used as a
   `NodeETL.transformer`.
@@ -21,18 +21,9 @@ from typing import Any
 
 import polars as pl
 
-from j6p.datatypes import AnnotatedLazyFrame, Fuser, Transformer
+from j6p.data_pipeline.datatypes import AnnotatedLazyFrame, Fuser, Transformer
 
 # ---- 1 -> 1 transformers ----
-
-
-def identity() -> Transformer:
-    """Return the 1 -> 1 no-op: the annotated lazy frame unchanged."""
-
-    def transformer(annotated_lazy_frame: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
-        return annotated_lazy_frame
-
-    return transformer
 
 
 def schwab_brokerage_transformer() -> Transformer:

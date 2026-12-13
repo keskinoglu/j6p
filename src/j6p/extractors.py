@@ -1,8 +1,9 @@
 """Extractors: source-specific readers that produce a single AnnotatedLazyFrame.
 
-An `Extractor` is the `extractor` of a `LeafETL` (see `j6p.etl`). Extractors
-are specific to their *source*, not merely the file format, so they are grouped
-by source below.
+An `Extractor` is the `extractor` of a `LeafETL` (see `j6p.data_pipeline.etl`).
+Extractors here are specific to their *source*, not merely the file format, so
+they are grouped by source below; generic format readers live in
+`j6p.data_pipeline.extractors`.
 """
 
 import json
@@ -14,7 +15,7 @@ from typing import NamedTuple
 import polars as pl
 import pymupdf
 
-from j6p.datatypes import AnnotatedLazyFrame, Extractor
+from j6p.data_pipeline.datatypes import AnnotatedLazyFrame, Extractor
 
 # ---- Schwab ----
 
@@ -438,45 +439,6 @@ def internal_counterparties_txt_reader(path: str | Path) -> Extractor:
         lazy_frame = pl.LazyFrame(
             {"Counterparty": names}, schema={"Counterparty": pl.String}
         )
-
-        annotations = {"source_path": p}
-        annotated_lazy_frame = AnnotatedLazyFrame(
-            lazy_frame=lazy_frame, annotations=annotations
-        )
-        return annotated_lazy_frame
-
-    return extractor
-
-
-# ---- Generic ----
-
-
-def xls_reader(path: str | Path, **kwargs) -> Extractor:
-    """Return a reader for an Excel file (.xls / .xlsx).
-
-    Requires an Excel engine (fastexcel or xlsx2csv for .xlsx; xlrd for .xls).
-    Install via: uv add fastexcel   or   uv add xlrd
-    """
-    p = Path(path)
-
-    def extractor() -> AnnotatedLazyFrame:
-        lazy_frame = pl.read_excel(p, **kwargs).lazy()
-
-        annotations = {"source_path": p}
-        annotated_lazy_frame = AnnotatedLazyFrame(
-            lazy_frame=lazy_frame, annotations=annotations
-        )
-        return annotated_lazy_frame
-
-    return extractor
-
-
-def parquet_reader(path: str | Path) -> Extractor:
-    """Return a reader for a previously-written Parquet file."""
-    p = Path(path)
-
-    def extractor() -> AnnotatedLazyFrame:
-        lazy_frame = pl.scan_parquet(p)
 
         annotations = {"source_path": p}
         annotated_lazy_frame = AnnotatedLazyFrame(
