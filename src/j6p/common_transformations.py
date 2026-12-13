@@ -53,19 +53,12 @@ def number_entries_within_day(
 
 
 def number_repeated_rows(
-    lazy_frame: pl.LazyFrame, columns_to_ignore: list[str] | None = None
+    lazy_frame: pl.LazyFrame, columns_to_match: list[str]
 ) -> pl.LazyFrame:
-    ignored = {POSITION_IN_DAY_COLUMN, *(columns_to_ignore or [])}
-    column_names = [
-        name for name in lazy_frame.collect_schema().names() if name not in ignored
-    ]
-    occurrence_of_identical_row = pl.int_range(pl.len()).over(column_names)
-
-    lazy_frame_with_occurrences = lazy_frame.with_columns(
-        occurrence_of_identical_row.alias(OCCURRENCE_COLUMN)
+    occurrence_from_oldest = pl.int_range(pl.len()).over(
+        columns_to_match, order_by=POSITION_IN_DAY_COLUMN
     )
-
-    return lazy_frame_with_occurrences
+    return lazy_frame.with_columns(occurrence_from_oldest.alias(OCCURRENCE_COLUMN))
 
 
 def convert_usd_string_to_decimal(
