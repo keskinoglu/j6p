@@ -1,4 +1,5 @@
 import re
+from datetime import date, datetime
 from pathlib import Path
 
 import polars as pl
@@ -15,6 +16,9 @@ from j6p.common_transformations import (
 from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Loader
 from j6p.data_pipeline.extractors import json_reader
+from j6p.data_pipeline.loaders import return_only
+from j6p.data_pipeline.transformers import stack
+from j6p.schwab_statements_pdf import build_schwab_banking_statement_pdf_reader
 
 
 def build_schwab_banking_json_etl(path: Path, *, loader: Loader) -> ETL:
@@ -89,3 +93,111 @@ def _add_new_schwab_account_column_from_filename(
     account = re.match(r"(.*?XXX\d+)", source_path.name).group(1)
     lazy_frame_with_account = lazy_frame.with_columns(pl.lit(account).alias("Account"))
     return lazy_frame_with_account
+
+
+def build_schwab_banking_statements_etl(paths: list[Path], *, loader: Loader) -> ETL:
+    return ETL(
+        extractors={
+            path.name: build_schwab_banking_statement_etl(path, loader=return_only())
+            for path in paths
+        },
+        transformer=stack(),
+        loader=loader,
+    )
+
+
+def build_schwab_banking_statement_etl(path: Path, *, loader: Loader) -> ETL:
+    return ETL(
+        extractors={
+            "schwab_statement": build_schwab_banking_statement_pdf_reader(path)
+        },
+        transformer=transform_schwab_banking_statement,
+        loader=loader,
+    )
+
+
+def transform_schwab_banking_statement(
+    schwab_statement: AnnotatedLazyFrame,
+) -> AnnotatedLazyFrame:
+    annotations = schwab_statement.annotations
+
+    lazy_frame_with_years = _add_year_from_statement_period(
+        schwab_statement.lazy_frame,
+        column="Date Posted",
+        statement_period=annotations["statement_period"],
+    )
+    lazy_frame_with_account = _add_new_schwab_account_column_from_account_number(
+        lazy_frame_with_years, annotations["account_number"]
+    )
+    lazy_frame_with_localized_dates = localize_dates_in_timezone(
+        lazy_frame_with_account,
+        columns=["Date Posted"],
+        date_format="%m/%d/%Y",
+        timezone="America/New_York",
+    )
+    lazy_frame_with_usd_str_to_decimal = convert_usd_string_to_decimal(
+        lazy_frame_with_localized_dates,
+        columns=["Debits", "Credits", "Balance"],
+        total_digits=18,
+        digits_after_decimal_point=2,
+    )
+    lazy_frame_with_reordered_columns = reorder_columns(
+        lazy_frame_with_usd_str_to_decimal,
+        column_names_left_to_right=["Date Posted", "Account"],
+    )
+    lazy_frame_with_positions = number_entries_within_day(
+        lazy_frame_with_reordered_columns,
+        date_column="Date Posted",
+        newest_first=False,
+    )
+    lazy_frame_with_occurrences = number_repeated_rows(lazy_frame_with_positions)
+
+    transformed_annotated_lazy_frame = AnnotatedLazyFrame(
+        lazy_frame=lazy_frame_with_occurrences,
+        annotations=annotations,
+    )
+    return transformed_annotated_lazy_frame
+
+
+def _add_new_schwab_account_column_from_account_number(
+    lazy_frame: pl.LazyFrame, account_number: str
+) -> pl.LazyFrame:
+    account = f"Schwab_Checking_XXX{account_number[-3:]}"
+    lazy_frame_with_account = lazy_frame.with_columns(pl.lit(account).alias("Account"))
+    return lazy_frame_with_account
+
+
+def _add_year_from_statement_period(
+    lazy_frame: pl.LazyFrame, column: str, statement_period: str
+) -> pl.LazyFrame:
+    first_day, last_day = _parse_first_and_last_day_of_statement_period(
+        statement_period
+    )
+    month = pl.col(column).str.slice(0, 2).cast(pl.Int8)
+    # A December-to-January statement covers two years.
+    year = (
+        pl.when(month <= last_day.month)
+        .then(pl.lit(last_day.year))
+        .otherwise(pl.lit(first_day.year))
+    )
+    date_with_year = pl.concat_str([pl.col(column), pl.lit("/"), year.cast(pl.String)])
+    return lazy_frame.with_columns(date_with_year.alias(column))
+
+
+def _parse_first_and_last_day_of_statement_period(
+    statement_period: str,
+) -> tuple[date, date]:
+    if " to " in statement_period:
+        first_day, last_day = statement_period.split(" to ")
+        return _parse_month_day_year(first_day), _parse_month_day_year(last_day)
+    month, first, last, year = re.fullmatch(
+        r"(\w+) (\d+)-(\d+), (\d{4})", statement_period
+    ).groups()
+    return (
+        _parse_month_day_year(f"{month} {first}, {year}"),
+        _parse_month_day_year(f"{month} {last}, {year}"),
+    )
+
+
+def _parse_month_day_year(text: str) -> date:
+    return datetime.strptime(text, "%B %d, %Y").date()

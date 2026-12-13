@@ -15,7 +15,6 @@ returns a closure named `transformer`.
 
 import re
 from collections.abc import Mapping
-from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -108,98 +107,6 @@ def _add_new_schwab_account_column_from_filename(
     account = re.match(r"(.*?XXX\d+)", source_path.name).group(1)
     lazy_frame_with_account = lazy_frame.with_columns(pl.lit(account).alias("Account"))
     return lazy_frame_with_account
-
-
-def schwab_banking_statement_transformer() -> Transformer:
-    """Return the 1 -> 1 transformer for Schwab banking statement PDFs."""
-
-    def transformer(annotated_lazy_frame: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
-        annotations = annotated_lazy_frame.annotations
-
-        lazy_frame_with_years = _add_year_from_statement_period(
-            annotated_lazy_frame.lazy_frame,
-            column="Date Posted",
-            statement_period=annotations["statement_period"],
-        )
-        lazy_frame_with_account = _add_new_schwab_account_column_from_account_number(
-            lazy_frame_with_years, annotations["account_number"]
-        )
-        lazy_frame_with_localized_dates = _localize_dates_in_timezone(
-            lazy_frame_with_account,
-            columns=["Date Posted"],
-            date_format="%m/%d/%Y",
-            timezone="America/New_York",
-        )
-        lazy_frame_with_usd_str_to_decimal = _convert_usd_string_to_decimal(
-            lazy_frame_with_localized_dates,
-            columns=["Debits", "Credits", "Balance"],
-            total_digits=18,
-            digits_after_decimal_point=2,
-        )
-        lazy_frame_with_reordered_columns = _reorder_columns(
-            lazy_frame_with_usd_str_to_decimal,
-            column_names_left_to_right=["Date Posted", "Account"],
-        )
-        lazy_frame_with_positions = _number_entries_within_day(
-            lazy_frame_with_reordered_columns,
-            date_column="Date Posted",
-            newest_first=False,
-        )
-        lazy_frame_with_occurrences = _number_repeated_rows(lazy_frame_with_positions)
-
-        transformed_annotated_lazy_frame = AnnotatedLazyFrame(
-            lazy_frame=lazy_frame_with_occurrences,
-            annotations=annotations,
-        )
-        return transformed_annotated_lazy_frame
-
-    return transformer
-
-
-def _add_new_schwab_account_column_from_account_number(
-    lazy_frame: pl.LazyFrame, account_number: str
-) -> pl.LazyFrame:
-    account = f"Schwab_Checking_XXX{account_number[-3:]}"
-    lazy_frame_with_account = lazy_frame.with_columns(pl.lit(account).alias("Account"))
-    return lazy_frame_with_account
-
-
-def _add_year_from_statement_period(
-    lazy_frame: pl.LazyFrame, column: str, statement_period: str
-) -> pl.LazyFrame:
-    """NOTE: a month after the period's last month belongs to the year the
-    period started in, so a December-to-January statement dates both correctly."""
-
-    first_day, last_day = _first_and_last_day_of_statement_period(statement_period)
-    month = pl.col(column).str.slice(0, 2).cast(pl.Int8)
-    year = (
-        pl.when(month <= last_day.month)
-        .then(pl.lit(last_day.year))
-        .otherwise(pl.lit(first_day.year))
-    )
-    date_with_year = pl.concat_str([pl.col(column), pl.lit("/"), year.cast(pl.String)])
-    return lazy_frame.with_columns(date_with_year.alias(column))
-
-
-def _first_and_last_day_of_statement_period(
-    statement_period: str,
-) -> tuple[date, date]:
-    """NOTE: accepts "August 1-31, 2026" and "January 31, 2026 to February 27, 2026"."""
-
-    if " to " in statement_period:
-        first_day, last_day = statement_period.split(" to ")
-        return _parse_month_day_year(first_day), _parse_month_day_year(last_day)
-    month, first, last, year = re.fullmatch(
-        r"(\w+) (\d+)-(\d+), (\d{4})", statement_period
-    ).groups()
-    return (
-        _parse_month_day_year(f"{month} {first}, {year}"),
-        _parse_month_day_year(f"{month} {last}, {year}"),
-    )
-
-
-def _parse_month_day_year(text: str) -> date:
-    return datetime.strptime(text, "%B %d, %Y").date()
 
 
 def wise_transformer() -> Transformer:
