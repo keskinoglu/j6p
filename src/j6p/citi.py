@@ -46,6 +46,7 @@ def build_citi_checking_etl(folder: Path, *, loader: Loader) -> ETL:
         transformer=build_duplicate_transactions_merger(
             schema=_CHECKING_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
+            columns_to_sort_by=["Account", "Posting Date"],
         ),
         loader=loader,
     )

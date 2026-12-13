@@ -109,75 +109,6 @@ def _add_new_schwab_account_column_from_filename(
     return lazy_frame_with_account
 
 
-def wise_transformer() -> Transformer:
-    """Return the 1 -> 1 transformer for Wise transaction-history exports."""
-
-    def transformer(annotated_lazy_frame: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
-        lazy_frame_with_settled_rows_only = _keep_rows_where_column_is_in(
-            annotated_lazy_frame.lazy_frame,
-            column="Status",
-            values=["COMPLETED", "REFUNDED"],
-        )
-        lazy_frame_with_dropped_columns = lazy_frame_with_settled_rows_only.drop(
-            ["Batch", "Note", "Target fee amount", "Target fee currency"]
-        )
-        lazy_frame_with_title_case_column_names = _rename_columns(
-            lazy_frame_with_dropped_columns,
-            old_to_new_column_names={
-                "Created on": "Created On",
-                "Finished on": "Finished On",
-                "Source fee amount": "Source Fee Amount",
-                "Source fee currency": "Source Fee Currency",
-                "Source name": "Source Name",
-                "Source amount (after fees)": "Source Amount (After Fees)",
-                "Source currency": "Source Currency",
-                "Target name": "Target Name",
-                "Target amount (after fees)": "Target Amount (After Fees)",
-                "Target currency": "Target Currency",
-                "Exchange rate": "Exchange Rate",
-                "Created by": "Created By",
-            },
-        )
-        lazy_frame_with_localized_dates = _localize_dates_in_timezone(
-            lazy_frame_with_title_case_column_names,
-            columns=["Created On", "Finished On"],
-            date_format="%Y-%m-%d %H:%M:%S",
-            timezone="UTC",
-        )
-        lazy_frame_with_decimal_amounts = _convert_decimal_string_to_decimal(
-            lazy_frame_with_localized_dates,
-            columns=[
-                "Source Fee Amount",
-                "Source Amount (After Fees)",
-                "Target Amount (After Fees)",
-            ],
-            total_digits=18,
-            digits_after_decimal_point=2,
-        )
-        lazy_frame_with_float_exchange_rate = _convert_string_to_float(
-            lazy_frame_with_decimal_amounts,
-            column="Exchange Rate",
-        )
-        lazy_frame_with_reordered_columns = _reorder_columns(
-            lazy_frame_with_float_exchange_rate,
-            column_names_left_to_right=["Created On", "Finished On", "Direction"],
-        )
-        lazy_frame_with_positions = _number_entries_within_day(
-            lazy_frame_with_reordered_columns,
-            date_column="Finished On",
-            newest_first=True,
-        )
-        lazy_frame_with_occurrences = _number_repeated_rows(lazy_frame_with_positions)
-
-        transformed_annotated_lazy_frame = AnnotatedLazyFrame(
-            lazy_frame=lazy_frame_with_occurrences,
-            annotations=annotated_lazy_frame.annotations,
-        )
-        return transformed_annotated_lazy_frame
-
-    return transformer
-
-
 def schwab_banking_known_balances_transformer() -> Transformer:
     """Return the 1 -> 1 transformer for the Schwab rows of a known-balances CSV."""
 
@@ -358,38 +289,6 @@ def schwab_banking_fuser() -> Fuser:
         sorted_lazy_frame = _sort_by_column(
             deduped_lazy_frame_without_occurrences,
             column="Posting Date",
-            descending=True,
-        )
-
-        merged_annotations = _merge_annotations_from_child_frames(annotated_lazy_frames)
-        annotated_lazy_frame = AnnotatedLazyFrame(
-            lazy_frame=sorted_lazy_frame, annotations=merged_annotations
-        )
-        return annotated_lazy_frame
-
-    return fuser
-
-
-def wise_fuser() -> Fuser:
-    """Return the N -> 1 fuser for Wise transaction-history exports.
-
-    Duplicate rows are dropped on *all* columns, not on ID alone: Wise reuses an
-    ID across the currency legs of one card transaction.
-    """
-
-    def fuser(annotated_lazy_frames: list[AnnotatedLazyFrame]) -> AnnotatedLazyFrame:
-        child_lazy_frames = [
-            annotated_lazy_frame.lazy_frame
-            for annotated_lazy_frame in annotated_lazy_frames
-        ]
-        stacked_lazy_frame = _stack_vertically(child_lazy_frames)
-        deduped_lazy_frame = _drop_duplicate_rows(stacked_lazy_frame)
-        deduped_lazy_frame_without_occurrences = deduped_lazy_frame.drop(
-            _OCCURRENCE_COLUMN
-        )
-        sorted_lazy_frame = _sort_by_column(
-            deduped_lazy_frame_without_occurrences,
-            column="Created On",
             descending=True,
         )
 

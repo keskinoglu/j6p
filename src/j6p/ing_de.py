@@ -75,6 +75,7 @@ def build_ing_de_checking_etl(
         transformer=build_duplicate_transactions_merger(
             schema=_CHECKING_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
+            columns_to_sort_by=["Account", "Posting Date"],
         ),
         loader=return_only(),
     )

@@ -109,7 +109,10 @@ def convert_string_to_unsigned_integer(
 
 
 def build_duplicate_transactions_merger(
-    *, schema: pl.Schema, columns_to_match: list[str]
+    *,
+    schema: pl.Schema,
+    columns_to_match: list[str],
+    columns_to_sort_by: list[str],
 ) -> Transformer:
     def transformer(**files: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
         no_transactions = pl.LazyFrame(schema=schema)
@@ -120,7 +123,7 @@ def build_duplicate_transactions_merger(
         merged_transactions = (
             stacked_transactions.group_by(*columns_to_match, OCCURRENCE_COLUMN)
             .agg(pl.all().drop_nulls().first())
-            .sort("Account", "Posting Date", POSITION_IN_DAY_COLUMN)
+            .sort(*columns_to_sort_by, POSITION_IN_DAY_COLUMN)
             .drop(POSITION_IN_DAY_COLUMN, OCCURRENCE_COLUMN)
         )
         return AnnotatedLazyFrame(
