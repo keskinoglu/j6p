@@ -31,6 +31,5 @@ class AnnotatedDataFrame:
 
 
 Extractor = Callable[[], AnnotatedLazyFrame]
-Transformer = Callable[[AnnotatedLazyFrame], AnnotatedLazyFrame]
-Fuser = Callable[[list[AnnotatedLazyFrame]], AnnotatedLazyFrame]
+Transformer = Callable[..., AnnotatedLazyFrame]
 Loader = Callable[[AnnotatedLazyFrame], AnnotatedLazyFrame]

@@ -1,21 +1,13 @@
 """Transformers: factories for annotated-lazy-frame transformations injected into ETLs.
 
-Two kinds live here, split by section:
-
-- **1 -> 1** transformers (`Transformer`): AnnotatedLazyFrame -> AnnotatedLazyFrame.
-  Used as a `LeafETL.transformer` (see `j6p.data_pipeline.etl`).
-- **N -> 1** fusion transformers (`Fuser`): a list of AnnotatedLazyFrames -> one
-  AnnotatedLazyFrame — i.e. how multiple annotated lazy frames are joined. Used as a
-  `NodeETL.transformer`.
-
-A fuser is essentially a transformer; both are kept in this one module, the
-section comments making the 1->1 vs N->1 distinction explicit. Each factory
-returns a closure named `transformer`.
+A `Transformer` is the `transformer` of an `ETL` (see `j6p.data_pipeline.etl`). It
+takes one or more annotated lazy frames, each under its input's name, and returns
+one. Each factory returns a closure named `transformer`.
 """
 
-from .datatypes import AnnotatedLazyFrame, Transformer
+import polars as pl
 
-# ---- 1 -> 1 transformers ----
+from .datatypes import AnnotatedLazyFrame, Transformer
 
 
 def identity() -> Transformer:
@@ -27,4 +19,20 @@ def identity() -> Transformer:
     return transformer
 
 
-# ---- N -> 1 fusion transformers ----
+def stack() -> Transformer:
+    """Return the N -> 1 transformer that stacks inputs sharing one schema."""
+
+    def transformer(**children: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
+        stacked_lazy_frame = pl.concat(
+            [child.lazy_frame for child in children.values()]
+        )
+
+        annotations = {
+            "children": {name: child.annotations for name, child in children.items()}
+        }
+        annotated_lazy_frame = AnnotatedLazyFrame(
+            lazy_frame=stacked_lazy_frame, annotations=annotations
+        )
+        return annotated_lazy_frame
+
+    return transformer

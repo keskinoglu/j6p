@@ -1,6 +1,6 @@
 """Extractors: generic readers that produce a single AnnotatedLazyFrame.
 
-An `Extractor` is the `extractor` of a `LeafETL` (see `j6p.data_pipeline.etl`).
+An `Extractor` is one of the `extractors` of an `ETL` (see `j6p.data_pipeline.etl`).
 These readers know file formats only, never sources. Text formats (CSV, TXT,
 Excel) are read as strings so the data stays exactly as written; typed formats
 (JSON, NDJSON, Parquet) keep the types they store. Every reader passes extra

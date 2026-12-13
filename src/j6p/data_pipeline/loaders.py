@@ -1,6 +1,6 @@
 """Loaders: the final ETL stage — return the annotated frame, optionally persist it.
 
-A loader is the `loader` of a `LeafETL`/`NodeETL` (see `j6p.data_pipeline.etl`).
+A loader is the `loader` of an `ETL` (see `j6p.data_pipeline.etl`).
 Every loader returns the annotated frame so the pipeline continues;
 `parquet_writer` also persists the inner lazy frame as a side effect,
 `return_only` does not.
