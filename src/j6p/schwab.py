@@ -1,13 +1,12 @@
 import re
-import warnings
 from datetime import date, datetime
 from pathlib import Path
 
 import polars as pl
 
 from j6p.common_transformations import (
-    OCCURRENCE_COLUMN,
-    POSITION_IN_DAY_COLUMN,
+    build_duplicate_transactions_merger,
+    build_running_balance_check,
     convert_string_to_unsigned_integer,
     convert_usd_string_to_decimal,
     localize_dates_in_timezone,
@@ -17,7 +16,7 @@ from j6p.common_transformations import (
     reorder_columns,
 )
 from j6p.data_pipeline import ETL, AnnotatedLazyFrame
-from j6p.data_pipeline.datatypes import Loader, Transformer
+from j6p.data_pipeline.datatypes import Loader
 from j6p.data_pipeline.extractors import csv_reader, json_reader
 from j6p.data_pipeline.loaders import return_only
 from j6p.schwab_statements_pdf import build_schwab_banking_statement_pdf_reader
@@ -41,8 +40,6 @@ _CHECKING_SCHEMA = pl.Schema(
         "Type": pl.String,
         "Statement Description": pl.String,
         "Statement Details": pl.String,
-        POSITION_IN_DAY_COLUMN: pl.UInt32,
-        OCCURRENCE_COLUMN: pl.Int64,
     }
 )
 
@@ -75,13 +72,19 @@ def build_schwab_checking_etl(
                 for path in statement_paths
             },
         },
-        transformer=_merge_duplicate_transactions,
+        transformer=build_duplicate_transactions_merger(
+            schema=_CHECKING_SCHEMA,
+            columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
+        ),
         loader=return_only(),
     )
     return ETL(
         extractors={"transactions": merged_transactions},
-        transformer=_build_running_balance_check(
-            allow_balance_mismatches=allow_balance_mismatches
+        transformer=build_running_balance_check(
+            balance_column="Balance (USD)",
+            change_in_balance=pl.col("Deposit (USD)").fill_null(0)
+            - pl.col("Withdrawal (USD)").fill_null(0),
+            allow_balance_mismatches=allow_balance_mismatches,
         ),
         loader=loader,
     )
@@ -114,67 +117,6 @@ def _reshape_statement_like_exports(
     return AnnotatedLazyFrame(
         lazy_frame=lazy_frame_with_occurrences, annotations=statement.annotations
     )
-
-
-def _merge_duplicate_transactions(**files: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
-    no_transactions = pl.LazyFrame(schema=_CHECKING_SCHEMA)
-    stacked_transactions = pl.concat(
-        [no_transactions, *(file.lazy_frame for file in files.values())],
-        how="diagonal",
-    )
-    merged_transactions = (
-        stacked_transactions.group_by(
-            *_COLUMNS_IDENTIFYING_A_TRANSACTION, OCCURRENCE_COLUMN
-        )
-        .agg(pl.all().drop_nulls().first())
-        .sort("Account", "Posting Date", POSITION_IN_DAY_COLUMN)
-        .select(_CHECKING_SCHEMA.names())
-        .drop(POSITION_IN_DAY_COLUMN, OCCURRENCE_COLUMN)
-    )
-    return AnnotatedLazyFrame(
-        lazy_frame=merged_transactions,
-        annotations={
-            "children": {name: file.annotations for name, file in files.items()}
-        },
-    )
-
-
-def _build_running_balance_check(*, allow_balance_mismatches: bool) -> Transformer:
-    def transformer(transactions: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
-        data_frame = transactions.lazy_frame.collect()
-
-        mismatches = _find_balance_mismatches(data_frame)
-        if not mismatches.is_empty():
-            places = ", ".join(
-                f"{account} on {posting_date:%Y-%m-%d}"
-                for account, posting_date in mismatches.rows()
-            )
-            message = (
-                "Balances don't add up, so a file is missing or a duplicate got "
-                f"through: {places}"
-            )
-            if not allow_balance_mismatches:
-                raise ValueError(message)
-            warnings.warn(message, stacklevel=2)
-
-        return AnnotatedLazyFrame(
-            lazy_frame=data_frame.lazy(), annotations=transactions.annotations
-        )
-
-    return transformer
-
-
-def _find_balance_mismatches(transactions: pl.DataFrame) -> pl.DataFrame:
-    previous_balance = pl.col("Balance (USD)").shift(1).over("Account")
-    expected_balance = (
-        previous_balance
-        + pl.col("Deposit (USD)").fill_null(0)
-        - pl.col("Withdrawal (USD)").fill_null(0)
-    )
-    is_first_of_account = pl.int_range(pl.len()).over("Account") == 0
-    return transactions.filter(
-        ~is_first_of_account & pl.col("Balance (USD)").ne_missing(expected_balance)
-    ).select("Account", "Posting Date")
 
 
 def build_schwab_banking_json_etl(path: Path, *, loader: Loader) -> ETL:

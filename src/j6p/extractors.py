@@ -56,49 +56,6 @@ def wise_csv_reader(path: str | Path) -> Extractor:
     return extractor
 
 
-# ---- ING DE ----
-
-
-_ING_DE_HEADER_PREFIX = "Buchung;"
-
-
-def ing_de_csv_reader(path: str | Path) -> Extractor:
-    """Return a reader for an ING Germany (ING-DiBa) Umsatzanzeige CSV file.
-
-    The export is a semicolon-separated, ISO-8859 CSV whose header row follows
-    a preamble of varying length.
-
-    Args:
-        path: Path to the ING CSV file.
-    """
-    p = Path(path)
-
-    def extractor() -> AnnotatedLazyFrame:
-        lazy_frame = pl.read_csv(
-            p,
-            separator=";",
-            infer_schema=False,
-            skip_rows=_count_lines_before_ing_de_header(p),
-            encoding="latin-1",
-        ).lazy()
-
-        annotations = {"source_path": p}
-        annotated_lazy_frame = AnnotatedLazyFrame(
-            lazy_frame=lazy_frame, annotations=annotations
-        )
-        return annotated_lazy_frame
-
-    return extractor
-
-
-def _count_lines_before_ing_de_header(path: Path) -> int:
-    with open(path, encoding="latin-1") as f:
-        for line_index, line in enumerate(f):
-            if line.startswith(_ING_DE_HEADER_PREFIX):
-                return line_index
-    raise ValueError(f"No ING header row starting with {_ING_DE_HEADER_PREFIX!r}")
-
-
 # ---- Known balances ----
 
 
