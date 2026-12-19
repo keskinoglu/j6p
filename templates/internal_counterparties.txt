@@ -7,8 +7,12 @@
 # your name and your partner's name, name variants ("Last, First", maiden names),
 # and the descriptions your banks use for transfers between your own accounts.
 #
+# Start a line with OUT: to match only withdrawals, or IN: to match only deposits.
+#
 # Examples:
 # Jane Doe
 # Doe, Jane
 # EXAMPLE BANK TRANSFER 1234
+# OUT: EXAMPLE PAYMENT SERVICE
+# IN: EXAMPLE SAVINGS BANK
 ### Fill Below ###
