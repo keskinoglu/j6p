@@ -12,23 +12,6 @@ import polars as pl
 
 from j6p.data_pipeline.datatypes import AnnotatedLazyFrame, Extractor
 
-# ---- Schwab ----
-
-
-def schwab_xml_reader(path: str | Path) -> Extractor:
-    """Return a reader for a Schwab OFX/XML 1099 file.
-
-    Not yet implemented — polars has no native XML scan. Parsing via stdlib xml
-    will be added when 1099 ingestion is built out.
-    """
-    p = Path(path)
-
-    def extractor() -> AnnotatedLazyFrame:
-        raise NotImplementedError(f"schwab_xml_reader not yet implemented for {p}")
-
-    return extractor
-
-
 # ---- Known balances ----
 
 

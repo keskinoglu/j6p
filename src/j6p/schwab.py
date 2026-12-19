@@ -16,7 +16,7 @@ from j6p.common_transformations import (
     reorder_columns,
 )
 from j6p.data_pipeline import ETL, AnnotatedLazyFrame
-from j6p.data_pipeline.datatypes import Loader
+from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.extractors import csv_reader, json_reader
 from j6p.data_pipeline.loaders import return_only
 from j6p.schwab_statements_pdf import build_schwab_banking_statement_pdf_reader
@@ -318,3 +318,11 @@ def _parse_first_and_last_day_of_statement_period(
 
 def _parse_month_day_year(text: str) -> date:
     return datetime.strptime(text, "%B %d, %Y").date()
+
+
+# TODO: read Schwab's 1099 tax forms (OFX/XML).
+def build_schwab_1099_xml_reader(path: Path) -> Extractor:
+    def extractor() -> AnnotatedLazyFrame:
+        raise NotImplementedError(f"Reading Schwab 1099 forms is not supported: {path}")
+
+    return extractor

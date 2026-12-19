@@ -273,34 +273,6 @@ def _merge_annotations_from_child_frames(
     return {"children": child_annotations}
 
 
-def schwab_banking_fuser() -> Fuser:
-    """Return the N -> 1 fuser for Schwab banking (checking) exports."""
-
-    def fuser(annotated_lazy_frames: list[AnnotatedLazyFrame]) -> AnnotatedLazyFrame:
-        child_lazy_frames = [
-            annotated_lazy_frame.lazy_frame
-            for annotated_lazy_frame in annotated_lazy_frames
-        ]
-        stacked_lazy_frame = _stack_vertically(child_lazy_frames)
-        deduped_lazy_frame = _drop_duplicate_rows(stacked_lazy_frame)
-        deduped_lazy_frame_without_occurrences = deduped_lazy_frame.drop(
-            _OCCURRENCE_COLUMN
-        )
-        sorted_lazy_frame = _sort_by_column(
-            deduped_lazy_frame_without_occurrences,
-            column="Posting Date",
-            descending=True,
-        )
-
-        merged_annotations = _merge_annotations_from_child_frames(annotated_lazy_frames)
-        annotated_lazy_frame = AnnotatedLazyFrame(
-            lazy_frame=sorted_lazy_frame, annotations=merged_annotations
-        )
-        return annotated_lazy_frame
-
-    return fuser
-
-
 def schwab_banking_balance_fuser() -> Fuser:
     """Return the fuser that balances Schwab checking against its known balances."""
 
@@ -763,21 +735,6 @@ def _parse_dates_in_iso_us_or_german_format(
     return lazy_frame.with_columns(parsed_dates)
 
 
-def _number_entries_within_day(
-    lazy_frame: pl.LazyFrame, date_column: str, *, newest_first: bool
-) -> pl.LazyFrame:
-    """NOTE: each day's entries are numbered from its oldest (0) upward, whichever
-    order the source lists them in. An export taken mid-day lacks only the day's
-    later entries, so it numbers the entries it has the same as a complete one."""
-
-    day = pl.col(date_column).dt.date()
-    row_in_day = pl.int_range(pl.len())
-    position_from_oldest = pl.len() - 1 - row_in_day if newest_first else row_in_day
-    return lazy_frame.with_columns(
-        position_from_oldest.over(day).cast(pl.UInt32).alias(_POSITION_IN_DAY_COLUMN)
-    )
-
-
 def _add_balances_with_adjustments(
     lazy_frame: pl.LazyFrame,
     *,
@@ -968,18 +925,6 @@ def _collect_end_of_day_known_balances(
     )
 
 
-def _add_missing_columns_as_null(
-    lazy_frame: pl.LazyFrame, columns: list[str]
-) -> pl.LazyFrame:
-    present_columns = lazy_frame.collect_schema().names()
-    missing_columns_as_null = [
-        pl.lit(None, dtype=pl.String).alias(column)
-        for column in columns
-        if column not in present_columns
-    ]
-    return lazy_frame.with_columns(missing_columns_as_null)
-
-
 def _convert_usd_string_to_decimal(
     lazy_frame: pl.LazyFrame,
     columns: list[str],
@@ -1029,43 +974,6 @@ def _convert_decimal_string_to_decimal(
     return lazy_frame_with_decimal_amounts
 
 
-def _convert_european_decimal_string_to_us_decimal(
-    lazy_frame: pl.LazyFrame,
-    columns: list[str],
-    total_digits: int,
-    digits_after_decimal_point: int,
-) -> pl.LazyFrame:
-    """Cast European-formatted strings (``.`` thousands, ``,`` decimal) to Decimal."""
-
-    expression_to_convert_european_to_us_format = (
-        pl.col(*columns)
-        .str.replace_all(".", "", literal=True)
-        .str.replace(",", ".", literal=True)
-    )
-
-    expression_to_cast_as_decimal = expression_to_convert_european_to_us_format.cast(
-        pl.Decimal(precision=total_digits, scale=digits_after_decimal_point),
-        strict=False,
-    )
-    lazy_frame_with_decimal_amounts = lazy_frame.with_columns(
-        expression_to_cast_as_decimal
-    )
-
-    return lazy_frame_with_decimal_amounts
-
-
-def _convert_string_to_float(
-    lazy_frame: pl.LazyFrame,
-    column: str,
-) -> pl.LazyFrame:
-    expression_to_cast_string_to_float = pl.col(column).cast(pl.Float64, strict=False)
-    lazy_frame_with_float_column = lazy_frame.with_columns(
-        expression_to_cast_string_to_float
-    )
-
-    return lazy_frame_with_float_column
-
-
 def _convert_string_to_unsigned_integer(
     lazy_frame: pl.LazyFrame,
     columns: list[str],
@@ -1108,21 +1016,6 @@ def _rename_columns(
     return lazy_frame.rename(old_to_new_column_names)
 
 
-def _replace_column_values(
-    lazy_frame: pl.LazyFrame,
-    column: str,
-    old_to_new_values: Mapping[str, str],
-) -> pl.LazyFrame:
-    """NOTE: values missing from ``old_to_new_values`` are kept unchanged."""
-
-    expression_to_replace_values = pl.col(column).replace(old_to_new_values)
-    lazy_frame_with_replaced_values = lazy_frame.with_columns(
-        expression_to_replace_values
-    )
-
-    return lazy_frame_with_replaced_values
-
-
 def _reorder_columns(
     lazy_frame: pl.LazyFrame,
     column_names_left_to_right: list[str],
@@ -1149,21 +1042,6 @@ def _drop_duplicate_rows(lazy_frame: pl.LazyFrame) -> pl.LazyFrame:
         name for name in column_names if name != _POSITION_IN_DAY_COLUMN
     ]
     return lazy_frame.unique(subset=matching_columns, keep="first", maintain_order=True)
-
-
-def _merge_duplicate_rows_ignoring(
-    lazy_frame: pl.LazyFrame, columns_to_ignore: list[str]
-) -> pl.LazyFrame:
-    column_names = lazy_frame.collect_schema().names()
-    ignored_columns = [*columns_to_ignore, _POSITION_IN_DAY_COLUMN]
-    key_columns = [name for name in column_names if name not in ignored_columns]
-    first_non_null_of_ignored_columns = [
-        pl.col(name).drop_nulls().first() for name in ignored_columns
-    ]
-    merged_lazy_frame = lazy_frame.group_by(key_columns, maintain_order=True).agg(
-        first_non_null_of_ignored_columns
-    )
-    return merged_lazy_frame.select(column_names)
 
 
 def _sort_by_column(
