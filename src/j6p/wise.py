@@ -68,6 +68,7 @@ def _build_wise_csv_etl(path: Path) -> ETL:
 
 
 def _transform_wise_csv(wise_export: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
+    # TODO: warn about unknown statuses; they are dropped for now.
     settled_transactions = wise_export.lazy_frame.filter(
         pl.col("Status").is_in(["COMPLETED", "REFUNDED"])
     ).drop("Batch", "Target fee amount", "Target fee currency")

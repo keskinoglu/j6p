@@ -17,6 +17,7 @@ from j6p.data_pipeline.loaders import return_only
 
 _HEADER_PREFIX = "Buchung;"
 _ENCODING = "latin-1"
+_CURRENCY_COLUMNS = ["Währung", "Währung_duplicated_0"]
 _COLUMNS_IDENTIFYING_A_TRANSACTION = [
     "Account",
     "Posting Date",
@@ -125,9 +126,8 @@ def _count_lines_before_header(path: Path) -> int:
 def _transform_ing_de_checking_csv(
     ing_export: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
-    lazy_frame_without_currencies = ing_export.lazy_frame.drop(
-        "Währung", "Währung_duplicated_0"
-    )
+    _raise_if_any_currency_is_not_eur(ing_export)
+    lazy_frame_without_currencies = ing_export.lazy_frame.drop(_CURRENCY_COLUMNS)
     # ING only includes Notiz and Referenz if they were chosen when exporting.
     present_columns = lazy_frame_without_currencies.collect_schema().names()
     lazy_frame_with_english_column_names = rename_columns(
@@ -167,6 +167,17 @@ def _transform_ing_de_checking_csv(
     return AnnotatedLazyFrame(
         lazy_frame=lazy_frame_with_occurrences, annotations=ing_export.annotations
     )
+
+
+def _raise_if_any_currency_is_not_eur(ing_export: AnnotatedLazyFrame) -> None:
+    rows_not_in_eur = ing_export.lazy_frame.filter(
+        pl.any_horizontal(pl.col(_CURRENCY_COLUMNS).ne_missing("EUR"))
+    ).collect()
+    if not rows_not_in_eur.is_empty():
+        raise ValueError(
+            f"{rows_not_in_eur.height} rows are not in EUR in "
+            f"{ing_export.annotations['source_path']}"
+        )
 
 
 def _add_new_ing_de_account_column_from_filename(

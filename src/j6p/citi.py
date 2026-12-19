@@ -64,6 +64,7 @@ def _build_citi_checking_csv_etl(path: Path) -> ETL:
 def _transform_citi_checking_csv(
     citi_export: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
+    # TODO: warn about unknown statuses; they are dropped for now.
     cleared_transactions = citi_export.lazy_frame.filter(
         pl.col("Status") == "Cleared"
     ).drop("Status")

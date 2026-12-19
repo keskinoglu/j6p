@@ -59,6 +59,9 @@ def number_entries_within_day(
 def number_repeated_rows(
     lazy_frame: pl.LazyFrame, columns_to_match: list[str]
 ) -> pl.LazyFrame:
+    # Assumes every file holds all of a day's identical transactions: if two files
+    # each hold a different one, both are numbered 0 and get merged into one.
+    # TODO: review this assumption.
     occurrence_from_oldest = pl.int_range(pl.len()).over(
         columns_to_match, order_by=POSITION_IN_DAY_COLUMN
     )
@@ -75,11 +78,11 @@ def convert_usd_string_to_decimal(
         pl.col(*columns)
         .str.replace_all(",", "", literal=True)
         .str.replace("$", "", literal=True)
+        .replace("", None)
     )
 
     expression_to_cast_as_decimal = expression_to_strip_usd_formatting.cast(
-        pl.Decimal(precision=total_digits, scale=digits_after_decimal_point),
-        strict=False,
+        pl.Decimal(precision=total_digits, scale=digits_after_decimal_point)
     )
     lazy_frame_with_decimal_amounts = lazy_frame.with_columns(
         expression_to_cast_as_decimal
@@ -120,6 +123,7 @@ def build_duplicate_transactions_merger(
             [no_transactions, *(file.lazy_frame for file in files.values())],
             how="diagonal",
         )
+        # TODO: warn when duplicates disagree; the first file's value wins for now.
         merged_transactions = (
             stacked_transactions.group_by(*columns_to_match, OCCURRENCE_COLUMN)
             .agg(pl.all().drop_nulls().first())

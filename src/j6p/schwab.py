@@ -153,6 +153,7 @@ def transform_schwab_banking_json(
 def transform_schwab_banking_csv(
     schwab_export: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
+    # TODO: warn about unknown statuses; they are dropped for now.
     posted_transactions = schwab_export.lazy_frame.filter(
         pl.col("Status") == "Posted"
     ).drop("Status")
