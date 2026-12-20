@@ -12,9 +12,56 @@ from j6p.common_transformations import (
     rename_columns,
 )
 from j6p.data_pipeline import ETL, AnnotatedLazyFrame
-from j6p.data_pipeline.datatypes import Loader
+from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
+from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
+
+# --- Checking: normalized ---
+
+
+def build_normalized_citi_checking_etl(
+    citi_checking: ETL,
+    *,
+    known_balances: ETL,
+    internal_counterparties: Extractor,
+    loader: Loader,
+    allow_adjustments: bool = False,
+) -> ETL:
+    return build_normalized_bank_etl(
+        {"transactions": citi_checking},
+        normalizer=_normalize_citi_checking,
+        known_balances=known_balances,
+        internal_counterparties=internal_counterparties,
+        allow_adjustments=allow_adjustments,
+        loader=loader,
+    )
+
+
+def _normalize_citi_checking(
+    transactions: AnnotatedLazyFrame,
+) -> AnnotatedLazyFrame:
+    normalized_transactions = select_normalized_columns(
+        transactions.lazy_frame,
+        posting_date=pl.col("Posting Date"),
+        institution=pl.lit("Citi"),
+        account=pl.col("Account"),
+        currency=pl.lit("USD"),
+        # Citi already writes debits as negative amounts.
+        amount=pl.col("Credit (USD)").fill_null(0) + pl.col("Debit (USD)").fill_null(0),
+        fee=pl.lit(None),
+        bank_balance=pl.lit(None),
+        bank_type=pl.lit(None),
+        counterparty=pl.col("Description"),
+        description=pl.col("Description"),
+    )
+    return AnnotatedLazyFrame(
+        lazy_frame=normalized_transactions, annotations=transactions.annotations
+    )
+
+
+# --- Checking: all files combined ---
+
 
 _COLUMNS_IDENTIFYING_A_TRANSACTION = [
     "Account",
@@ -50,6 +97,9 @@ def build_citi_checking_etl(folder: Path, *, loader: Loader) -> ETL:
         ),
         loader=loader,
     )
+
+
+# --- CSV exports ---
 
 
 def _build_citi_checking_csv_etl(path: Path) -> ETL:

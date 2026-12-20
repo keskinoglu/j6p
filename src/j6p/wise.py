@@ -1,3 +1,5 @@
+import re
+from datetime import date
 from pathlib import Path
 
 import polars as pl
@@ -10,13 +12,453 @@ from j6p.common_transformations import (
     rename_columns,
 )
 from j6p.data_pipeline import ETL, AnnotatedLazyFrame
-from j6p.data_pipeline.datatypes import Loader
+from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
+from j6p.data_pipeline.transformers import stack
+from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
+
+# --- Normalized: statements and transaction history combined ---
+
+
+_TIMEZONE = "Europe/Berlin"
+_DIRECT_PAYMENT_ACCOUNT = "wise_direct_payment"
+_TRANSACTION_HISTORY_ACCOUNT = "transaction_history"
+_AMOUNT_WITH_FEE = pl.col("Source Amount (After Fees)") + pl.col(
+    "Source Fee Amount"
+).fill_null(0)
+
+
+def build_normalized_wise_etl(
+    *,
+    statements: ETL,
+    statement_periods: ETL,
+    transaction_history: ETL,
+    known_balances: ETL,
+    internal_counterparties: Extractor,
+    loader: Loader,
+    allow_adjustments: bool = False,
+) -> ETL:
+    return build_normalized_bank_etl(
+        {
+            "statements": statements,
+            "statement_periods": statement_periods,
+            "transaction_history": transaction_history,
+        },
+        normalizer=_normalize_wise,
+        known_balances=known_balances,
+        internal_counterparties=internal_counterparties,
+        allow_adjustments=allow_adjustments,
+        loader=loader,
+    )
+
+
+def _normalize_wise(
+    statements: AnnotatedLazyFrame,
+    statement_periods: AnnotatedLazyFrame,
+    transaction_history: AnnotatedLazyFrame,
+) -> AnnotatedLazyFrame:
+    # TODO: warn about
+    # - dates that only one of the two sources covers,
+    # - transaction history from before the statements begin, because their opening
+    #   balance already includes it,
+    # - a move between jars with only one side, because a statement is missing,
+    # - rows in the transaction history that are not in the statements.
+    # Both are used several times below; without cache() Polars rereads their files.
+    statement_rows = statements.lazy_frame.cache()
+    history = _add_statement_ids_and_types(transaction_history.lazy_frame).cache()
+    normalized_transactions = pl.concat(
+        [
+            _normalize_statements(statement_rows, history),
+            _normalize_direct_payments(
+                statement_rows, statement_periods.lazy_frame, history
+            ),
+            _normalize_dates_without_statements(
+                statement_rows, statement_periods.lazy_frame, history
+            ),
+        ]
+    )
+    return AnnotatedLazyFrame(
+        lazy_frame=normalized_transactions,
+        annotations={
+            "children": {
+                "statements": statements.annotations,
+                "statement_periods": statement_periods.annotations,
+                "transaction_history": transaction_history.annotations,
+            }
+        },
+    )
+
+
+def _add_statement_ids_and_types(transaction_history: pl.LazyFrame) -> pl.LazyFrame:
+    return transaction_history.with_columns(
+        pl.col("Finished On").dt.convert_time_zone(_TIMEZONE),
+        pl.col("ID").str.extract(r"^([A-Z_]+)").alias("Type"),
+        # The statements call CARD_TRANSACTION-123 just CARD-123.
+        pl.col("ID").str.replace("_TRANSACTION-", "-").alias("Statement ID"),
+    )
+
+
+def _normalize_statements(
+    statements: pl.LazyFrame, transaction_history: pl.LazyFrame
+) -> pl.LazyFrame:
+    fees_from_transaction_history = transaction_history.select(
+        pl.col("Statement ID").alias("TransferWise ID"),
+        pl.col("Source Fee Currency").alias("Currency"),
+        pl.col("Source Fee Amount").alias("_history_fee"),
+    ).unique(["TransferWise ID", "Currency"])
+    statements_with_history_fees = statements.join(
+        fees_from_transaction_history,
+        on=["TransferWise ID", "Currency"],
+        how="left",
+        maintain_order="left",
+    )
+    is_withdrawal = pl.col("Amount") < 0
+    fee = pl.coalesce(
+        pl.col("Total fees").replace(0, None),
+        pl.when(is_withdrawal).then(pl.col("_history_fee").replace(0, None)),
+    )
+    return select_normalized_columns(
+        statements_with_history_fees,
+        posting_date=pl.col("Date Time"),
+        institution=pl.lit("Wise"),
+        account=pl.col("Account"),
+        currency=pl.col("Currency"),
+        amount=pl.col("Amount"),
+        fee=fee,
+        bank_balance=pl.col("Running Balance"),
+        bank_type=pl.col("Transaction Details Type"),
+        counterparty=pl.coalesce("Payer Name", "Payee Name", "Merchant"),
+        description=pl.col("Description"),
+    )
+
+
+def _normalize_direct_payments(
+    statements: pl.LazyFrame,
+    statement_periods: pl.LazyFrame,
+    transaction_history: pl.LazyFrame,
+) -> pl.LazyFrame:
+    payments_paid_by_another_bank = _select_dates_with_statements(
+        transaction_history.filter(
+            pl.col("Status") == "COMPLETED",
+            pl.col("Direction") == "OUT",
+            pl.col("Type") == "TRANSFER",
+        )
+        .with_columns(pl.col("Source Currency").alias("Currency"))
+        .join(
+            statements, left_on="Statement ID", right_on="TransferWise ID", how="anti"
+        ),
+        statement_periods,
+    )
+    top_ups_converted_on_arrival = (
+        transaction_history.filter(
+            pl.col("Source Currency") != pl.col("Target Currency")
+        )
+        .with_columns(
+            pl.col("Source Currency").alias("Currency"),
+            pl.lit("MONEY_ADDED").alias("Type"),
+        )
+        .join(
+            statements.filter(pl.col("Transaction Details Type") == "MONEY_ADDED"),
+            left_on="Statement ID",
+            right_on="TransferWise ID",
+            how="semi",
+        )
+    )
+    direct_payments = pl.concat(
+        [payments_paid_by_another_bank, top_ups_converted_on_arrival]
+    )
+    money_arriving = direct_payments.with_columns(
+        _AMOUNT_WITH_FEE.alias("Amount"),
+        pl.lit(None, dtype=pl.Decimal(18, 2)).alias("Fee"),
+        _AMOUNT_WITH_FEE.alias("Balance"),
+        pl.col("Source Name").alias("Counterparty"),
+    )
+    money_leaving = direct_payments.with_columns(
+        (-_AMOUNT_WITH_FEE).alias("Amount"),
+        pl.col("Source Fee Amount").alias("Fee"),
+        pl.lit(0, dtype=pl.Decimal(18, 2)).alias("Balance"),
+        pl.col("Target Name").alias("Counterparty"),
+    )
+    return select_normalized_columns(
+        pl.concat([money_arriving, money_leaving], how="vertical_relaxed").sort(
+            "Finished On", "ID", maintain_order=True
+        ),
+        posting_date=pl.col("Finished On"),
+        institution=pl.lit("Wise"),
+        account=pl.lit(_DIRECT_PAYMENT_ACCOUNT),
+        currency=pl.col("Currency"),
+        amount=pl.col("Amount"),
+        fee=pl.col("Fee"),
+        bank_balance=pl.col("Balance"),
+        bank_type=pl.col("Type"),
+        counterparty=pl.col("Counterparty"),
+        description=pl.col("Reference"),
+    )
+
+
+def _select_dates_with_statements(
+    transactions: pl.LazyFrame, statement_periods: pl.LazyFrame
+) -> pl.LazyFrame:
+    return (
+        _mark_dates_with_statements(transactions, statement_periods)
+        .filter(pl.col("_has_statement"))
+        .drop("_has_statement")
+    )
+
+
+def _normalize_dates_without_statements(
+    statements: pl.LazyFrame,
+    statement_periods: pl.LazyFrame,
+    transaction_history: pl.LazyFrame,
+) -> pl.LazyFrame:
+    transactions_per_currency = _split_into_one_row_per_currency(
+        _drop_moves_between_jars(_drop_refunded_payments(transaction_history))
+    )
+    transactions_not_in_statements = _select_dates_without_statements(
+        transactions_per_currency, statement_periods
+    ).join(
+        statements,
+        left_on=["Statement ID", "Currency"],
+        right_on=["TransferWise ID", "Currency"],
+        how="anti",
+        maintain_order="left",
+    )
+    other_side = (
+        pl.when(pl.col("Direction") == "IN")
+        .then("Source Name")
+        .otherwise("Target Name")
+    )
+    return select_normalized_columns(
+        transactions_not_in_statements,
+        posting_date=pl.col("Finished On"),
+        institution=pl.lit("Wise"),
+        account=pl.lit(_TRANSACTION_HISTORY_ACCOUNT),
+        currency=pl.col("Currency"),
+        amount=pl.col("Amount"),
+        fee=pl.col("Fee"),
+        bank_balance=pl.lit(None),
+        bank_type=pl.col("Type"),
+        counterparty=other_side,
+        description=pl.col("Reference"),
+    )
+
+
+def _split_into_one_row_per_currency(transactions: pl.LazyFrame) -> pl.LazyFrame:
+    numbered_transactions = transactions.with_row_index("_transaction")
+    money_leaving = numbered_transactions.filter(
+        pl.col("Direction").is_in(["OUT", "NEUTRAL"])
+    ).with_columns(
+        pl.col("Source Currency").alias("Currency"),
+        (-_AMOUNT_WITH_FEE).alias("Amount"),
+        pl.col("Source Fee Amount").alias("Fee"),
+    )
+    money_arriving = numbered_transactions.filter(
+        pl.col("Direction").is_in(["IN", "NEUTRAL"])
+    ).with_columns(
+        pl.col("Target Currency").alias("Currency"),
+        pl.col("Target Amount (After Fees)").alias("Amount"),
+        pl.lit(None, dtype=pl.Decimal(18, 2)).alias("Fee"),
+    )
+    return pl.concat([money_leaving, money_arriving]).sort(
+        "_transaction", maintain_order=True
+    )
+
+
+def _drop_moves_between_jars(transactions: pl.LazyFrame) -> pl.LazyFrame:
+    is_move_between_jars = (pl.col("Direction") == "NEUTRAL") & (
+        pl.col("Source Currency") == pl.col("Target Currency")
+    )
+    return transactions.filter(~is_move_between_jars)
+
+
+def _drop_refunded_payments(transactions: pl.LazyFrame) -> pl.LazyFrame:
+    # Wise adds no row for the money coming back; only the payment's status changes.
+    is_refunded_payment = (pl.col("Direction") == "OUT") & (
+        pl.col("Status") == "REFUNDED"
+    )
+    return transactions.filter(~is_refunded_payment)
+
+
+def _select_dates_without_statements(
+    transactions: pl.LazyFrame, statement_periods: pl.LazyFrame
+) -> pl.LazyFrame:
+    return (
+        _mark_dates_with_statements(transactions, statement_periods)
+        .filter(~pl.col("_has_statement"))
+        .drop("_has_statement")
+    )
+
+
+def _mark_dates_with_statements(
+    transactions: pl.LazyFrame, statement_periods: pl.LazyFrame
+) -> pl.LazyFrame:
+    days_with_statements = (
+        statement_periods.select("Currency", pl.date_ranges("From", "To").alias("_day"))
+        .explode("_day")
+        .unique()
+        .with_columns(pl.lit(True).alias("_has_statement"))
+    )
+    return (
+        transactions.with_columns(pl.col("Finished On").dt.date().alias("_day"))
+        .join(
+            days_with_statements,
+            on=["Currency", "_day"],
+            how="left",
+            maintain_order="left",
+        )
+        .with_columns(pl.col("_has_statement").fill_null(False))
+        .drop("_day")
+    )
+
+
+# --- Statements: every change to a balance ---
+
+
+_COLUMNS_IDENTIFYING_A_STATEMENT_ROW = [
+    "Account",
+    "TransferWise ID",
+    "Date Time",
+    "Amount",
+    "Running Balance",
+]
+_STATEMENTS_SCHEMA = pl.Schema(
+    {
+        "Date Time": pl.Datetime(time_zone=_TIMEZONE),
+        "Account": pl.String,
+        "Currency": pl.String,
+        "Amount": pl.Decimal(18, 2),
+        "Total fees": pl.Decimal(18, 2),
+        "Running Balance": pl.Decimal(18, 2),
+        "TransferWise ID": pl.String,
+        "Transaction Type": pl.String,
+        "Transaction Details Type": pl.String,
+        "Description": pl.String,
+        "Payer Name": pl.String,
+        "Payee Name": pl.String,
+        "Merchant": pl.String,
+    }
+)
+_STATEMENT_PERIODS_SCHEMA = pl.Schema(
+    {"Currency": pl.String, "From": pl.Date, "To": pl.Date}
+)
+
+
+def build_wise_statements_etl(folder: Path, *, loader: Loader) -> ETL:
+    # TODO: warn about files in the folder that are not read, and if there are none.
+    csv_paths = _find_statement_paths(folder)
+    return ETL(
+        extractors={
+            str(path.relative_to(folder)): _build_wise_statement_csv_etl(path)
+            for path in csv_paths
+        },
+        transformer=build_duplicate_transactions_merger(
+            schema=_STATEMENTS_SCHEMA,
+            columns_to_match=_COLUMNS_IDENTIFYING_A_STATEMENT_ROW,
+            columns_to_sort_by=["Account", "Date Time"],
+        ),
+        loader=loader,
+    )
+
+
+def _build_wise_statement_csv_etl(path: Path) -> ETL:
+    return ETL(
+        extractors={"statement": csv_reader(path)},
+        transformer=_transform_wise_statement_csv,
+        loader=return_only(),
+    )
+
+
+def _transform_wise_statement_csv(statement: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
+    account, *_ = _parse_statement_file_name(statement.annotations["source_path"])
+    lazy_frame_with_account = statement.lazy_frame.with_columns(
+        pl.lit(account).alias("Account")
+    )
+    lazy_frame_with_localized_dates = localize_dates_in_timezone(
+        lazy_frame_with_account,
+        columns=["Date Time"],
+        date_format="%d-%m-%Y %H:%M:%S%.f",
+        timezone=_TIMEZONE,
+    )
+    lazy_frame_with_numbers = lazy_frame_with_localized_dates.with_columns(
+        pl.col("Amount", "Total fees", "Running Balance").cast(pl.Decimal(18, 2))
+    )
+    lazy_frame_with_fees_in_payments = _add_separate_fee_rows_to_their_payments(
+        lazy_frame_with_numbers
+    )
+    lazy_frame_with_positions = number_entries_within_day(
+        lazy_frame_with_fees_in_payments, date_column="Date Time", newest_first=True
+    )
+    lazy_frame_with_occurrences = number_repeated_rows(
+        lazy_frame_with_positions,
+        columns_to_match=_COLUMNS_IDENTIFYING_A_STATEMENT_ROW,
+    )
+    return AnnotatedLazyFrame(
+        lazy_frame=lazy_frame_with_occurrences, annotations=statement.annotations
+    )
+
+
+def _add_separate_fee_rows_to_their_payments(
+    statement: pl.LazyFrame,
+) -> pl.LazyFrame:
+    # With "show fees separately" ticked, a fee is the row right below its payment.
+    is_fee = pl.col("TransferWise ID").str.starts_with("FEE-")
+    fee_below = pl.when(
+        pl.col("TransferWise ID").shift(-1) == "FEE-" + pl.col("TransferWise ID")
+    ).then(pl.col("Amount").shift(-1))
+    return statement.with_columns(
+        (pl.col("Amount") + fee_below.fill_null(0)).cast(pl.Decimal(18, 2))
+    ).filter(~is_fee)
+
+
+def build_wise_statement_periods_etl(folder: Path, *, loader: Loader) -> ETL:
+    return ETL(
+        extractors={
+            "no_statements": _build_statement_periods_reader([]),
+            "statements": _build_statement_periods_reader(
+                _find_statement_paths(folder)
+            ),
+        },
+        transformer=stack(),
+        loader=loader,
+    )
+
+
+def _build_statement_periods_reader(paths: list[Path]) -> Extractor:
+    def extractor() -> AnnotatedLazyFrame:
+        periods = [_parse_statement_file_name(path)[1:] for path in paths]
+        return AnnotatedLazyFrame(
+            lazy_frame=pl.LazyFrame(
+                periods, schema=_STATEMENT_PERIODS_SCHEMA, orient="row"
+            ),
+            annotations={"source_paths": paths},
+        )
+
+    return extractor
+
+
+def _parse_statement_file_name(path: Path) -> tuple[str, str, date, date]:
+    account, currency, first_day, last_day = re.match(
+        r"statement_(\d+)_([A-Z]{3})_(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})", path.name
+    ).groups()
+    return (
+        account,
+        currency,
+        date.fromisoformat(first_day),
+        date.fromisoformat(last_day),
+    )
+
+
+def _find_statement_paths(folder: Path) -> list[Path]:
+    return sorted(folder.rglob("statement_*.csv", case_sensitive=False))
+
+
+# --- Transaction history: every payment and its fee, but no balances ---
+
 
 # Wise reuses an ID when one card payment draws on several currencies.
-_COLUMNS_IDENTIFYING_A_TRANSACTION = ["ID", "Source Currency"]
-_TRANSACTIONS_SCHEMA = pl.Schema(
+_COLUMNS_IDENTIFYING_A_TRANSACTION_HISTORY_ROW = ["ID", "Source Currency"]
+_TRANSACTION_HISTORY_SCHEMA = pl.Schema(
     {
         "Created On": pl.Datetime(time_zone="UTC"),
         "Finished On": pl.Datetime(time_zone="UTC"),
@@ -40,36 +482,43 @@ _TRANSACTIONS_SCHEMA = pl.Schema(
 )
 
 
-def build_wise_transactions_etl(folder: Path, *, loader: Loader) -> ETL:
+def build_wise_transaction_history_etl(folder: Path, *, loader: Loader) -> ETL:
     # Wise file names contain dates and the first file wins when duplicates differ,
     # so newest first keeps the latest version, e.g. REFUNDED instead of COMPLETED.
     # TODO: find the latest version without relying on file names.
-    csv_paths = sorted(folder.glob("*.csv", case_sensitive=False), reverse=True)
-    if not csv_paths:
-        raise FileNotFoundError(f"No Wise CSV files in {folder}")
-
+    # TODO: warn if there are no files.
+    csv_paths = sorted(
+        folder.rglob("*transaction-history*.csv", case_sensitive=False),
+        key=lambda path: path.name,
+        reverse=True,
+    )
     return ETL(
-        extractors={path.name: _build_wise_csv_etl(path) for path in csv_paths},
+        extractors={
+            str(path.relative_to(folder)): _build_wise_transaction_history_csv_etl(path)
+            for path in csv_paths
+        },
         transformer=build_duplicate_transactions_merger(
-            schema=_TRANSACTIONS_SCHEMA,
-            columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
+            schema=_TRANSACTION_HISTORY_SCHEMA,
+            columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION_HISTORY_ROW,
             columns_to_sort_by=["Finished On"],
         ),
         loader=loader,
     )
 
 
-def _build_wise_csv_etl(path: Path) -> ETL:
+def _build_wise_transaction_history_csv_etl(path: Path) -> ETL:
     return ETL(
-        extractors={"wise_export": csv_reader(path)},
-        transformer=_transform_wise_csv,
+        extractors={"transaction_history": csv_reader(path)},
+        transformer=_transform_wise_transaction_history_csv,
         loader=return_only(),
     )
 
 
-def _transform_wise_csv(wise_export: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
+def _transform_wise_transaction_history_csv(
+    transaction_history: AnnotatedLazyFrame,
+) -> AnnotatedLazyFrame:
     # TODO: warn about unknown statuses; they are dropped for now.
-    settled_transactions = wise_export.lazy_frame.filter(
+    settled_transactions = transaction_history.lazy_frame.filter(
         pl.col("Status").is_in(["COMPLETED", "REFUNDED"])
     ).drop("Batch", "Target fee amount", "Target fee currency")
     lazy_frame_with_title_case_column_names = rename_columns(
@@ -107,8 +556,10 @@ def _transform_wise_csv(wise_export: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
         lazy_frame_with_numbers, date_column="Finished On", newest_first=True
     )
     lazy_frame_with_occurrences = number_repeated_rows(
-        lazy_frame_with_positions, columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION
+        lazy_frame_with_positions,
+        columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION_HISTORY_ROW,
     )
     return AnnotatedLazyFrame(
-        lazy_frame=lazy_frame_with_occurrences, annotations=wise_export.annotations
+        lazy_frame=lazy_frame_with_occurrences,
+        annotations=transaction_history.annotations,
     )

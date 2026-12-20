@@ -1,0 +1,374 @@
+from collections.abc import Mapping
+from pathlib import Path
+
+import polars as pl
+
+from j6p.data_pipeline import ETL, AnnotatedLazyFrame
+from j6p.data_pipeline.datatypes import Extractor, Loader, Transformer
+from j6p.data_pipeline.extractors import csv_reader
+from j6p.data_pipeline.loaders import return_only
+
+# --- All steps combined ---
+
+
+# TODO: put all pipeline settings in one place:
+# - how strict to be: stop, warn or guess (allow_adjustments is the first of these),
+# - the Polars engine: pl.Config.set_engine_affinity("in-memory") took the ledger from
+#   1.15s to 0.42s, because the default engine is made for very large data.
+def build_normalized_bank_etl(
+    bank_data: Mapping[str, Extractor],
+    *,
+    normalizer: Transformer,
+    known_balances: ETL,
+    internal_counterparties: Extractor,
+    allow_adjustments: bool,
+    loader: Loader,
+) -> ETL:
+    normalized_transactions = ETL(
+        extractors=bank_data,
+        transformer=normalizer,
+        loader=return_only(),
+    )
+    transactions_with_balances = ETL(
+        extractors={
+            "transactions": normalized_transactions,
+            "known_balances": known_balances,
+        },
+        transformer=build_balance_filler(allow_adjustments=allow_adjustments),
+        loader=return_only(),
+    )
+    return ETL(
+        extractors={
+            "transactions": transactions_with_balances,
+            "internal_counterparties": internal_counterparties,
+        },
+        transformer=mark_internal_transfers,
+        loader=loader,
+    )
+
+
+# --- Columns every bank has ---
+
+
+def select_normalized_columns(
+    transactions: pl.LazyFrame,
+    *,
+    posting_date: pl.Expr,
+    institution: pl.Expr,
+    account: pl.Expr,
+    currency: pl.Expr,
+    amount: pl.Expr,
+    fee: pl.Expr,
+    bank_balance: pl.Expr,
+    bank_type: pl.Expr,
+    counterparty: pl.Expr,
+    description: pl.Expr,
+) -> pl.LazyFrame:
+    return transactions.select(
+        posting_date.alias("Posting Date"),
+        institution.alias("Institution"),
+        account.cast(pl.String).alias("Account"),
+        currency.alias("Currency"),
+        amount.cast(pl.Decimal(18, 2)).alias("Amount"),
+        fee.cast(pl.Decimal(18, 2)).alias("Fee"),
+        bank_balance.cast(pl.Decimal(18, 2)).alias("Balance"),
+        bank_type.cast(pl.String).alias("Type"),
+        counterparty.alias("Counterparty"),
+        description.alias("Description"),
+    )
+
+
+# --- Balances ---
+
+
+_PIPELINE_ADJUSTMENT = "pipeline_adjustment"
+_BALANCE_SOURCES = pl.Enum(
+    ["source_file", "known_balances", "assumed", _PIPELINE_ADJUSTMENT]
+)
+_BALANCE_IDENTIFIERS = ["Institution", "Account", "Currency"]
+_MONEY = pl.Decimal(18, 2)
+_COLUMNS_LEFT_TO_RIGHT = [
+    "Posting Date",
+    *_BALANCE_IDENTIFIERS,
+    "Amount",
+    "Fee",
+    "Balance",
+    "Balance Source",
+    "Type",
+    "Counterparty",
+    "Description",
+]
+
+
+def build_balance_filler(*, allow_adjustments: bool) -> Transformer:
+    def transformer(
+        transactions: AnnotatedLazyFrame, known_balances: AnnotatedLazyFrame
+    ) -> AnnotatedLazyFrame:
+        transaction_rows = transactions.lazy_frame.cache()
+        known_balance_rows = _reshape_known_balances_as_end_of_day_rows(
+            known_balances.lazy_frame, transaction_rows
+        )
+        rows_with_balances = _count_balances_from_newest_to_oldest(
+            transaction_rows, known_balance_rows
+        ).cache()
+        gaps = rows_with_balances.filter(pl.col("_missing_amount") != 0)
+        transactions_and_adjustments = pl.concat(
+            [
+                rows_with_balances.filter(~pl.col("_is_known_balance")),
+                _build_adjustments(gaps, allow_adjustments=allow_adjustments),
+            ]
+        ).sort("_row", maintain_order=True)
+        return AnnotatedLazyFrame(
+            lazy_frame=_stop_on_unknown_balance_sources(
+                transactions_and_adjustments.select(_COLUMNS_LEFT_TO_RIGHT)
+            ),
+            annotations={
+                "children": {
+                    "transactions": transactions.annotations,
+                    "known_balances": known_balances.annotations,
+                }
+            },
+        )
+
+    return transformer
+
+
+def _reshape_known_balances_as_end_of_day_rows(
+    known_balances: pl.LazyFrame, transactions: pl.LazyFrame
+) -> pl.LazyFrame:
+    # TODO: raise when a known balance disagrees with the bank's own; the bank's is
+    # used for now. A known balance without an account is the total of all accounts in
+    # that currency.
+    accounts_without_bank_balances = (
+        transactions.group_by(_BALANCE_IDENTIFIERS)
+        .agg(pl.col("Balance").is_null().all().alias("_has_no_bank_balances"))
+        .filter("_has_no_bank_balances")
+    )
+    end_of_day = (
+        pl.col("Date")
+        .dt.combine(pl.time(23, 59, 59))
+        .dt.replace_time_zone(transactions.collect_schema()["Posting Date"].time_zone)
+    )
+    return (
+        _fill_in_account_if_currency_has_only_one(known_balances, transactions)
+        .join(
+            accounts_without_bank_balances,
+            on=_BALANCE_IDENTIFIERS,
+            how="semi",
+            nulls_equal=True,
+        )
+        .select(
+            end_of_day.alias("Posting Date"),
+            *_BALANCE_IDENTIFIERS,
+            pl.lit(0).cast(_MONEY).alias("Amount"),
+            "Balance",
+        )
+    )
+
+
+def _fill_in_account_if_currency_has_only_one(
+    known_balances: pl.LazyFrame, transactions: pl.LazyFrame
+) -> pl.LazyFrame:
+    only_accounts = (
+        transactions.group_by("Institution", "Currency")
+        .agg(
+            pl.col("Account").first().alias("_only_account"),
+            pl.col("Account").n_unique().alias("_number_of_accounts"),
+        )
+        .filter(pl.col("_number_of_accounts") == 1)
+        .drop("_number_of_accounts")
+    )
+    return known_balances.join(
+        only_accounts, on=["Institution", "Currency"], how="left"
+    ).with_columns(pl.coalesce("Account", "_only_account").alias("Account"))
+
+
+def _count_balances_from_newest_to_oldest(
+    transactions: pl.LazyFrame, known_balances: pl.LazyFrame
+) -> pl.LazyFrame:
+    rows = (
+        pl.concat(
+            [
+                transactions.with_columns(pl.lit(False).alias("_is_known_balance")),
+                known_balances.with_columns(pl.lit(True).alias("_is_known_balance")),
+            ],
+            how="diagonal",
+        )
+        .sort("Posting Date", "_is_known_balance", maintain_order=True)
+        .with_row_index("_row")
+    )
+
+    # Adding up the amounts gives every balance except for a constant: whatever was
+    # in the account before the first transaction. Each given balance reveals it, and
+    # two given balances that reveal different constants have a gap between them.
+    total_so_far = pl.col("Amount").cum_sum().over(_BALANCE_IDENTIFIERS)
+    starting_balance = pl.col("Balance") - total_so_far
+    starting_balance_of_next_given = starting_balance.backward_fill().over(
+        _BALANCE_IDENTIFIERS
+    )
+    starting_balance_of_previous_given = starting_balance.forward_fill().over(
+        _BALANCE_IDENTIFIERS
+    )
+    # TODO: warn when the start is assumed to be 0.
+    counted_balance = total_so_far + pl.coalesce(
+        starting_balance_of_next_given, starting_balance_of_previous_given, pl.lit(0)
+    )
+    missing_amount = (
+        starting_balance.backward_fill().shift(-1).over(_BALANCE_IDENTIFIERS)
+        - starting_balance
+    )
+    has_known_balance = pl.col("_is_known_balance").any().over(_BALANCE_IDENTIFIERS)
+    has_bank_balance = pl.col("Balance").is_not_null().any().over(_BALANCE_IDENTIFIERS)
+    return rows.with_columns(
+        counted_balance.cast(_MONEY).alias("Balance"),
+        pl.when(has_known_balance)
+        .then(pl.lit("known_balances"))
+        .when(has_bank_balance)
+        .then(pl.lit("source_file"))
+        .otherwise(pl.lit("assumed"))
+        .alias("Balance Source"),
+        missing_amount.fill_null(0).cast(_MONEY).alias("_missing_amount"),
+    )
+
+
+def _build_adjustments(gaps: pl.LazyFrame, *, allow_adjustments: bool) -> pl.LazyFrame:
+    gap_description = pl.format(
+        "balances don't add up after {} in {} {} {}",
+        pl.col("Posting Date").dt.strftime("%Y-%m-%d"),
+        "Institution",
+        pl.col("Account").fill_null("(no account)"),
+        "Currency",
+    )
+    return gaps.with_columns(
+        pl.col("_missing_amount").alias("Amount"),
+        (pl.col("Balance") + pl.col("_missing_amount")).cast(_MONEY).alias("Balance"),
+        (pl.lit(_PIPELINE_ADJUSTMENT) if allow_adjustments else gap_description).alias(
+            "Balance Source"
+        ),
+        pl.lit(None, dtype=_MONEY).alias("Fee"),
+        pl.lit(None, dtype=pl.String).alias("Type"),
+        pl.lit(None, dtype=pl.String).alias("Counterparty"),
+        pl.lit(None, dtype=pl.String).alias("Description"),
+    )
+
+
+def _stop_on_unknown_balance_sources(transactions: pl.LazyFrame) -> pl.LazyFrame:
+    # A gap that may not be adjusted has its description as balance source, so this
+    # strict cast fails and the error shows the description.
+    return transactions.with_columns(
+        pl.col("Balance Source").cast(_BALANCE_SOURCES).cast(pl.String)
+    )
+
+
+def build_known_balances_etl(path: Path) -> ETL:
+    return ETL(
+        extractors={"known_balances": csv_reader(path)},
+        transformer=_parse_known_balances,
+        loader=return_only(),
+    )
+
+
+def _parse_known_balances(known_balances: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
+    # TODO: raise on rows with a missing value or an unknown institution or account;
+    # they match no transactions and are ignored for now.
+    is_comment = pl.col("Date").str.starts_with("#").fill_null(False)
+    parsed_known_balances = known_balances.lazy_frame.filter(~is_comment).with_columns(
+        pl.col("Date").str.to_date("%Y-%m-%d"), pl.col("Balance").cast(_MONEY)
+    )
+    return AnnotatedLazyFrame(
+        lazy_frame=parsed_known_balances, annotations=known_balances.annotations
+    )
+
+
+# --- Internal transfers ---
+
+
+_WITHDRAWALS_ONLY_PREFIX = "OUT:"
+_DEPOSITS_ONLY_PREFIX = "IN:"
+_TYPES_FOR_OWN_MOVES = {
+    "Wise": ["CONVERSION", "MONEY_ADDED", "BALANCE_TRANSACTION"],
+}
+
+
+def mark_internal_transfers(
+    transactions: AnnotatedLazyFrame, internal_counterparties: AnnotatedLazyFrame
+) -> AnnotatedLazyFrame:
+    numbered_transactions = transactions.lazy_frame.with_row_index("_row").cache()
+    transactions_in_list = _select_transactions_with_a_name_in_list(
+        numbered_transactions, _parse_names(internal_counterparties.lazy_frame)
+    )
+    transfer = (
+        pl.when(pl.col("Balance Source") == _PIPELINE_ADJUSTMENT)
+        .then(pl.lit("Adjustment"))
+        .when(_is_own_move() | pl.col("_is_in_list").is_not_null())
+        .then(pl.lit("Internal"))
+    )
+    transactions_with_transfer = (
+        numbered_transactions.join(
+            transactions_in_list, on="_row", how="left", maintain_order="left"
+        )
+        .with_columns(transfer.alias("Transfer"))
+        .drop("_row", "_is_in_list")
+    )
+    return AnnotatedLazyFrame(
+        lazy_frame=transactions_with_transfer,
+        annotations={
+            "children": {
+                "transactions": transactions.annotations,
+                "internal_counterparties": internal_counterparties.annotations,
+            }
+        },
+    )
+
+
+def _select_transactions_with_a_name_in_list(
+    numbered_transactions: pl.LazyFrame, names: pl.LazyFrame
+) -> pl.LazyFrame:
+    contains_name = (
+        pl.col("Counterparty")
+        .str.to_lowercase()
+        .str.contains(pl.col("_name").str.to_lowercase(), literal=True)
+    )
+    has_right_direction = (
+        pl.when("_is_for_withdrawals")
+        .then(pl.col("Amount") < 0)
+        .when("_is_for_deposits")
+        .then(pl.col("Amount") > 0)
+        .otherwise(True)
+    )
+    return (
+        numbered_transactions.select("_row", "Counterparty", "Amount")
+        .join(names, how="cross")
+        .filter(contains_name & has_right_direction)
+        .select("_row", pl.lit(True).alias("_is_in_list"))
+        .unique("_row")
+    )
+
+
+def _parse_names(internal_counterparties: pl.LazyFrame) -> pl.LazyFrame:
+    line = pl.col("line").str.strip_chars()
+    is_for_withdrawals = line.str.starts_with(_WITHDRAWALS_ONLY_PREFIX)
+    is_for_deposits = line.str.starts_with(_DEPOSITS_ONLY_PREFIX)
+    name = (
+        pl.when(is_for_withdrawals)
+        .then(line.str.strip_prefix(_WITHDRAWALS_ONLY_PREFIX))
+        .when(is_for_deposits)
+        .then(line.str.strip_prefix(_DEPOSITS_ONLY_PREFIX))
+        .otherwise(line)
+        .str.strip_chars()
+    )
+    # An empty name would match every transaction.
+    return internal_counterparties.filter(
+        (name != "") & ~line.str.starts_with("#")
+    ).select(
+        name.alias("_name"),
+        is_for_withdrawals.alias("_is_for_withdrawals"),
+        is_for_deposits.alias("_is_for_deposits"),
+    )
+
+
+def _is_own_move() -> pl.Expr:
+    return pl.any_horizontal(
+        (pl.col("Institution") == institution) & pl.col("Type").is_in(types)
+        for institution, types in _TYPES_FOR_OWN_MOVES.items()
+    ).fill_null(False)

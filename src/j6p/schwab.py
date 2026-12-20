@@ -1,12 +1,14 @@
 import re
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 import polars as pl
+import pymupdf
 
 from j6p.common_transformations import (
     build_duplicate_transactions_merger,
-    build_running_balance_check,
     convert_string_to_unsigned_integer,
     convert_usd_string_to_decimal,
     localize_dates_in_timezone,
@@ -19,7 +21,62 @@ from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.extractors import csv_reader, json_reader
 from j6p.data_pipeline.loaders import return_only
-from j6p.schwab_statements_pdf import build_schwab_banking_statement_pdf_reader
+from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
+
+# --- Checking: normalized ---
+
+
+def build_normalized_schwab_checking_etl(
+    schwab_checking: ETL,
+    *,
+    known_balances: ETL,
+    internal_counterparties: Extractor,
+    loader: Loader,
+    allow_adjustments: bool = False,
+) -> ETL:
+    return build_normalized_bank_etl(
+        {"transactions": schwab_checking},
+        normalizer=_normalize_schwab_checking,
+        known_balances=known_balances,
+        internal_counterparties=internal_counterparties,
+        allow_adjustments=allow_adjustments,
+        loader=loader,
+    )
+
+
+def _normalize_schwab_checking(
+    transactions: AnnotatedLazyFrame,
+) -> AnnotatedLazyFrame:
+    # TODO: warn about deposits and withdrawals without statement text; the exports
+    # don't say who the other side is, so they are marked External for now.
+    description_with_statement_text = pl.concat_str(
+        "Description",
+        "Statement Description",
+        "Statement Details",
+        separator=" ",
+        ignore_nulls=True,
+    )
+    normalized_transactions = select_normalized_columns(
+        transactions.lazy_frame,
+        posting_date=pl.col("Posting Date"),
+        institution=pl.lit("Schwab"),
+        account=pl.col("Account"),
+        currency=pl.lit("USD"),
+        amount=pl.col("Deposit (USD)").fill_null(0)
+        - pl.col("Withdrawal (USD)").fill_null(0),
+        fee=pl.lit(None),
+        bank_balance=pl.col("Balance (USD)"),
+        bank_type=pl.col("Type"),
+        counterparty=description_with_statement_text,
+        description=pl.col("Description"),
+    )
+    return AnnotatedLazyFrame(
+        lazy_frame=normalized_transactions, annotations=transactions.annotations
+    )
+
+
+# --- Checking: all files combined ---
+
 
 _COLUMNS_IDENTIFYING_A_TRANSACTION = [
     "Account",
@@ -44,16 +101,14 @@ _CHECKING_SCHEMA = pl.Schema(
 )
 
 
-def build_schwab_checking_etl(
-    folder: Path, *, loader: Loader, allow_balance_mismatches: bool = False
-) -> ETL:
+def build_schwab_checking_etl(folder: Path, *, loader: Loader) -> ETL:
     json_paths = sorted(folder.glob("*.json", case_sensitive=False))
     csv_paths = sorted(folder.glob("*.csv", case_sensitive=False))
     statement_paths = sorted(folder.glob("*.pdf", case_sensitive=False))
     if not (json_paths or csv_paths or statement_paths):
         raise FileNotFoundError(f"No Schwab JSON, CSV or PDF files in {folder}")
 
-    merged_transactions = ETL(
+    return ETL(
         extractors={
             **{
                 path.name: build_schwab_banking_json_etl(path, loader=return_only())
@@ -77,61 +132,17 @@ def build_schwab_checking_etl(
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
             columns_to_sort_by=["Account", "Posting Date"],
         ),
-        loader=return_only(),
-    )
-    return ETL(
-        extractors={"transactions": merged_transactions},
-        transformer=build_running_balance_check(
-            balance_column="Balance (USD)",
-            change_in_balance=pl.col("Deposit (USD)").fill_null(0)
-            - pl.col("Withdrawal (USD)").fill_null(0),
-            allow_balance_mismatches=allow_balance_mismatches,
-        ),
         loader=loader,
     )
 
 
-def _reshape_statement_like_exports(
-    statement: AnnotatedLazyFrame,
-) -> AnnotatedLazyFrame:
-    lazy_frame_with_transactions_only = statement.lazy_frame.filter(
-        ~pl.col("Description").is_in(["Beginning Balance", "Ending Balance"])
-    )
-    lazy_frame_with_export_column_names = rename_columns(
-        lazy_frame_with_transactions_only,
-        old_to_new_column_names={
-            "Date Posted": "Posting Date",
-            "Description": "Statement Description",
-            "Details": "Statement Details",
-            "Debits (USD)": "Withdrawal (USD)",
-            "Credits (USD)": "Deposit (USD)",
-        },
-    )
-    lazy_frame_with_positions = number_entries_within_day(
-        lazy_frame_with_export_column_names,
-        date_column="Posting Date",
-        newest_first=False,
-    )
-    lazy_frame_with_occurrences = number_repeated_rows(
-        lazy_frame_with_positions, columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION
-    )
-    return AnnotatedLazyFrame(
-        lazy_frame=lazy_frame_with_occurrences, annotations=statement.annotations
-    )
+# --- JSON and CSV exports ---
 
 
 def build_schwab_banking_json_etl(path: Path, *, loader: Loader) -> ETL:
     return ETL(
         extractors={"schwab_export": json_reader(path)},
         transformer=transform_schwab_banking_json,
-        loader=loader,
-    )
-
-
-def build_schwab_banking_csv_etl(path: Path, *, loader: Loader) -> ETL:
-    return ETL(
-        extractors={"schwab_export": csv_reader(path)},
-        transformer=transform_schwab_banking_csv,
         loader=loader,
     )
 
@@ -147,6 +158,18 @@ def transform_schwab_banking_json(
     )
     return AnnotatedLazyFrame(
         lazy_frame=cleaned_transactions, annotations=schwab_export.annotations
+    )
+
+
+def _extract_records_under_key(lazy_frame: pl.LazyFrame, key: str) -> pl.LazyFrame:
+    return lazy_frame.select(pl.col(key).explode()).unnest(key)
+
+
+def build_schwab_banking_csv_etl(path: Path, *, loader: Loader) -> ETL:
+    return ETL(
+        extractors={"schwab_export": csv_reader(path)},
+        transformer=transform_schwab_banking_csv,
+        loader=loader,
     )
 
 
@@ -219,16 +242,44 @@ def _clean_posted_transactions(
     )
 
 
-def _extract_records_under_key(lazy_frame: pl.LazyFrame, key: str) -> pl.LazyFrame:
-    return lazy_frame.select(pl.col(key).explode()).unnest(key)
-
-
 def _add_new_schwab_account_column_from_filename(
     lazy_frame: pl.LazyFrame, source_path: Path
 ) -> pl.LazyFrame:
     account = re.match(r"(.*?XXX\d+)", source_path.name).group(1)
     lazy_frame_with_account = lazy_frame.with_columns(pl.lit(account).alias("Account"))
     return lazy_frame_with_account
+
+
+# --- PDF statements: cleaned ---
+
+
+def _reshape_statement_like_exports(
+    statement: AnnotatedLazyFrame,
+) -> AnnotatedLazyFrame:
+    lazy_frame_with_transactions_only = statement.lazy_frame.filter(
+        ~pl.col("Description").is_in(["Beginning Balance", "Ending Balance"])
+    )
+    lazy_frame_with_export_column_names = rename_columns(
+        lazy_frame_with_transactions_only,
+        old_to_new_column_names={
+            "Date Posted": "Posting Date",
+            "Description": "Statement Description",
+            "Details": "Statement Details",
+            "Debits (USD)": "Withdrawal (USD)",
+            "Credits (USD)": "Deposit (USD)",
+        },
+    )
+    lazy_frame_with_positions = number_entries_within_day(
+        lazy_frame_with_export_column_names,
+        date_column="Posting Date",
+        newest_first=False,
+    )
+    lazy_frame_with_occurrences = number_repeated_rows(
+        lazy_frame_with_positions, columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION
+    )
+    return AnnotatedLazyFrame(
+        lazy_frame=lazy_frame_with_occurrences, annotations=statement.annotations
+    )
 
 
 def _build_schwab_banking_statement_etl(path: Path) -> ETL:
@@ -277,14 +328,6 @@ def transform_schwab_banking_statement(
     return transformed_annotated_lazy_frame
 
 
-def _add_new_schwab_account_column_from_account_number(
-    lazy_frame: pl.LazyFrame, account_number: str
-) -> pl.LazyFrame:
-    account = f"Schwab_Checking_XXX{account_number[-3:]}"
-    lazy_frame_with_account = lazy_frame.with_columns(pl.lit(account).alias("Account"))
-    return lazy_frame_with_account
-
-
 def _add_year_from_statement_period(
     lazy_frame: pl.LazyFrame, column: str, statement_period: str
 ) -> pl.LazyFrame:
@@ -319,6 +362,214 @@ def _parse_first_and_last_day_of_statement_period(
 
 def _parse_month_day_year(text: str) -> date:
     return datetime.strptime(text, "%B %d, %Y").date()
+
+
+def _add_new_schwab_account_column_from_account_number(
+    lazy_frame: pl.LazyFrame, account_number: str
+) -> pl.LazyFrame:
+    account = f"Schwab_Checking_XXX{account_number[-3:]}"
+    lazy_frame_with_account = lazy_frame.with_columns(pl.lit(account).alias("Account"))
+    return lazy_frame_with_account
+
+
+# --- PDF statements: read from the page ---
+
+
+_STATEMENT_COLUMN_ORDER = [
+    "Date Posted",
+    "Description",
+    "Details",
+    "Debits",
+    "Credits",
+    "Balance",
+]
+_MONTH = (
+    r"(?:January|February|March|April|May|June|July"
+    r"|August|September|October|November|December)"
+)
+_STATEMENT_PERIOD = re.compile(
+    rf"(?P<first_day>{_MONTH} \d{{1,2}}(?:-\d{{1,2}})?, \d{{4}})"
+    rf"(?: to\n?[^\n]*?(?P<last_day>{_MONTH} \d{{1,2}}, \d{{4}}))?"
+)
+_ACCOUNT_NUMBER = re.compile(r"(?<=Account Number: )\d+")
+_POSTING_DATE = re.compile(r"\d{2}/\d{2}")
+_AMOUNT = re.compile(r"\(?\$?[\d,]+\.\d{2}\)?")
+_PAGE_FOOTER = re.compile(r"^(?:Page \d+ of \d+|©)")
+_ACTIVITY_HEADER_WORDS = {"Description", "Debits", "Credits", "Balance"}
+_AMOUNT_COLUMNS = ["Debits", "Credits", "Balance"]
+_ENDING_BALANCE = "Ending Balance"
+
+
+class _Word(NamedTuple):
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    text: str
+
+
+_Line = list[_Word]
+
+
+@dataclass
+class _ActivityRow:
+    date_posted: str
+    description: str
+    amounts_by_column: dict[str, str]
+    detail_lines: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _AmountColumns:
+    left_edge: float
+    right_edge_by_name: dict[str, float]
+
+
+def build_schwab_banking_statement_pdf_reader(path: Path) -> Extractor:
+    def extractor() -> AnnotatedLazyFrame:
+        with pymupdf.open(path) as document:
+            lines_per_page = [_group_words_into_lines(page) for page in document]
+        document_text = "\n".join(
+            _join_words(line) for lines in lines_per_page for line in lines
+        )
+
+        activity_rows = _find_activity_rows(lines_per_page)
+        activity_records = [
+            _convert_activity_row_to_record(row) for row in activity_rows
+        ]
+        lazy_frame = pl.LazyFrame(
+            activity_records,
+            schema={name: pl.String for name in _STATEMENT_COLUMN_ORDER},
+        )
+
+        annotations = {
+            "source_path": path,
+            "account_number": _find_account_number(document_text),
+            "statement_period": _find_statement_period(document_text),
+        }
+        annotated_lazy_frame = AnnotatedLazyFrame(
+            lazy_frame=lazy_frame, annotations=annotations
+        )
+        return annotated_lazy_frame
+
+    return extractor
+
+
+def _group_words_into_lines(page: pymupdf.Page) -> list[_Line]:
+    # Words can be stored in any order in a PDF, so lines are rebuilt from positions.
+    words = sorted(
+        (_Word(*word[:5]) for word in page.get_text("words")),
+        key=lambda word: (word.y1, word.x0),
+    )
+    lines: list[_Line] = []
+    for word in words:
+        if lines and _share_baseline(lines[-1][0], word):
+            lines[-1].append(word)
+        else:
+            lines.append([word])
+    return [sorted(line, key=lambda word: word.x0) for line in lines]
+
+
+def _share_baseline(word: _Word, other_word: _Word) -> bool:
+    half_word_height = (word.y1 - word.y0) / 2
+    return abs(word.y1 - other_word.y1) < half_word_height
+
+
+def _find_activity_rows(
+    lines_per_page: list[list[_Line]],
+) -> list[_ActivityRow]:
+    rows: list[_ActivityRow] = []
+    for lines in lines_per_page:
+        amount_columns = None
+        for line in lines:
+            if amount_columns is None:
+                amount_columns = _find_amount_columns_if_header(line)
+                continue
+            if _PAGE_FOOTER.match(_join_words(line)):
+                break
+            if row := _parse_activity_row_if_starts_row(line, amount_columns):
+                rows.append(row)
+                if row.description == _ENDING_BALANCE:
+                    return rows
+            elif rows:
+                rows[-1].detail_lines.append(_join_words(line))
+    return rows
+
+
+def _find_amount_columns_if_header(line: _Line) -> _AmountColumns | None:
+    words_by_text = {word.text: word for word in line}
+    if not _ACTIVITY_HEADER_WORDS <= words_by_text.keys():
+        return None
+    return _AmountColumns(
+        left_edge=words_by_text["Debits"].x0,
+        right_edge_by_name={name: words_by_text[name].x1 for name in _AMOUNT_COLUMNS},
+    )
+
+
+def _parse_activity_row_if_starts_row(
+    line: _Line, amount_columns: _AmountColumns
+) -> _ActivityRow | None:
+    amounts = [word for word in line if _is_in_amount_columns(word, amount_columns)]
+    text_words = [word for word in line if word not in amounts]
+    if not text_words or not _POSTING_DATE.fullmatch(text_words[0].text):
+        return None
+    return _ActivityRow(
+        date_posted=text_words[0].text,
+        description=_join_words(text_words[1:]),
+        amounts_by_column={
+            _find_nearest_amount_column(word, amount_columns): word.text
+            for word in amounts
+        },
+    )
+
+
+def _is_in_amount_columns(word: _Word, amount_columns: _AmountColumns) -> bool:
+    return (
+        _AMOUNT.fullmatch(word.text) is not None and word.x1 > amount_columns.left_edge
+    )
+
+
+def _join_words(words: list[_Word]) -> str:
+    return " ".join(word.text for word in words)
+
+
+def _find_nearest_amount_column(word: _Word, amount_columns: _AmountColumns) -> str:
+    return min(
+        amount_columns.right_edge_by_name,
+        key=lambda name: abs(amount_columns.right_edge_by_name[name] - word.x1),
+    )
+
+
+def _convert_activity_row_to_record(row: _ActivityRow) -> dict[str, str | None]:
+    return {
+        "Date Posted": row.date_posted,
+        "Description": row.description,
+        "Details": " ".join(row.detail_lines) or None,
+        "Debits": row.amounts_by_column.get("Debits"),
+        "Credits": row.amounts_by_column.get("Credits"),
+        "Balance": row.amounts_by_column.get("Balance"),
+    }
+
+
+def _find_account_number(document_text: str) -> str:
+    return _find_first_match(document_text, _ACCOUNT_NUMBER)[0]
+
+
+def _find_statement_period(document_text: str) -> str:
+    # A period spanning two months wraps onto the next line of the PDF.
+    match = _find_first_match(document_text, _STATEMENT_PERIOD)
+    if match["last_day"] is None:
+        return match["first_day"]
+    return f"{match['first_day']} to {match['last_day']}"
+
+
+def _find_first_match(text: str, pattern: re.Pattern) -> re.Match:
+    if match := pattern.search(text):
+        return match
+    raise ValueError(f"No text matching {pattern.pattern!r}")
+
+
+# --- 1099 tax forms ---
 
 
 # TODO: read Schwab's 1099 tax forms (OFX/XML).

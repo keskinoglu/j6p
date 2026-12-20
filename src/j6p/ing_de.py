@@ -5,7 +5,6 @@ import polars as pl
 
 from j6p.common_transformations import (
     build_duplicate_transactions_merger,
-    build_running_balance_check,
     localize_dates_in_timezone,
     number_entries_within_day,
     number_repeated_rows,
@@ -14,10 +13,53 @@ from j6p.common_transformations import (
 from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.loaders import return_only
+from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
 
-_HEADER_PREFIX = "Buchung;"
-_ENCODING = "latin-1"
-_CURRENCY_COLUMNS = ["Währung", "Währung_duplicated_0"]
+# --- Checking: normalized ---
+
+
+def build_normalized_ing_de_checking_etl(
+    ing_de_checking: ETL,
+    *,
+    known_balances: ETL,
+    internal_counterparties: Extractor,
+    loader: Loader,
+    allow_adjustments: bool = False,
+) -> ETL:
+    return build_normalized_bank_etl(
+        {"transactions": ing_de_checking},
+        normalizer=_normalize_ing_de_checking,
+        known_balances=known_balances,
+        internal_counterparties=internal_counterparties,
+        allow_adjustments=allow_adjustments,
+        loader=loader,
+    )
+
+
+def _normalize_ing_de_checking(
+    transactions: AnnotatedLazyFrame,
+) -> AnnotatedLazyFrame:
+    normalized_transactions = select_normalized_columns(
+        transactions.lazy_frame,
+        posting_date=pl.col("Posting Date"),
+        institution=pl.lit("ING"),
+        account=pl.col("Account"),
+        currency=pl.lit("EUR"),
+        amount=pl.col("Amount (EUR)"),
+        fee=pl.lit(None),
+        bank_balance=pl.col("Balance (EUR)"),
+        bank_type=pl.col("Transaction Type"),
+        counterparty=pl.col("Payer/Payee"),
+        description=pl.col("Description"),
+    )
+    return AnnotatedLazyFrame(
+        lazy_frame=normalized_transactions, annotations=transactions.annotations
+    )
+
+
+# --- Checking: all files combined ---
+
+
 _COLUMNS_IDENTIFYING_A_TRANSACTION = [
     "Account",
     "Posting Date",
@@ -38,6 +80,32 @@ _CHECKING_SCHEMA = pl.Schema(
         "Amount (EUR)": pl.Decimal(18, 2),
     }
 )
+
+
+def build_ing_de_checking_etl(folder: Path, *, loader: Loader) -> ETL:
+    csv_paths = sorted(folder.glob("*.csv", case_sensitive=False))
+    if not csv_paths:
+        raise FileNotFoundError(f"No ING CSV files in {folder}")
+
+    return ETL(
+        extractors={
+            path.name: _build_ing_de_checking_csv_etl(path) for path in csv_paths
+        },
+        transformer=build_duplicate_transactions_merger(
+            schema=_CHECKING_SCHEMA,
+            columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
+            columns_to_sort_by=["Account", "Posting Date"],
+        ),
+        loader=loader,
+    )
+
+
+# --- CSV exports ---
+
+
+_HEADER_PREFIX = "Buchung;"
+_ENCODING = "latin-1"
+_CURRENCY_COLUMNS = ["Währung", "Währung_duplicated_0"]
 _GERMAN_TO_ENGLISH_COLUMN_NAMES = {
     "Buchung": "Posting Date",
     "Wertstellungsdatum": "Value Date",
@@ -60,35 +128,6 @@ _GERMAN_TO_ENGLISH_TRANSACTION_TYPES = {
     "Überweisung": "Transfer",
     "Entgelt": "Fee",
 }
-
-
-def build_ing_de_checking_etl(
-    folder: Path, *, loader: Loader, allow_balance_mismatches: bool = False
-) -> ETL:
-    csv_paths = sorted(folder.glob("*.csv", case_sensitive=False))
-    if not csv_paths:
-        raise FileNotFoundError(f"No ING CSV files in {folder}")
-
-    merged_transactions = ETL(
-        extractors={
-            path.name: _build_ing_de_checking_csv_etl(path) for path in csv_paths
-        },
-        transformer=build_duplicate_transactions_merger(
-            schema=_CHECKING_SCHEMA,
-            columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
-            columns_to_sort_by=["Account", "Posting Date"],
-        ),
-        loader=return_only(),
-    )
-    return ETL(
-        extractors={"transactions": merged_transactions},
-        transformer=build_running_balance_check(
-            balance_column="Balance (EUR)",
-            change_in_balance=pl.col("Amount (EUR)"),
-            allow_balance_mismatches=allow_balance_mismatches,
-        ),
-        loader=loader,
-    )
 
 
 def _build_ing_de_checking_csv_etl(path: Path) -> ETL:
@@ -126,8 +165,9 @@ def _count_lines_before_header(path: Path) -> int:
 def _transform_ing_de_checking_csv(
     ing_export: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
-    _raise_if_any_currency_is_not_eur(ing_export)
-    lazy_frame_without_currencies = ing_export.lazy_frame.drop(_CURRENCY_COLUMNS)
+    lazy_frame_without_currencies = _keep_amounts_only_if_in_eur(
+        ing_export.lazy_frame
+    ).drop(_CURRENCY_COLUMNS)
     # ING only includes Notiz and Referenz if they were chosen when exporting.
     present_columns = lazy_frame_without_currencies.collect_schema().names()
     lazy_frame_with_english_column_names = rename_columns(
@@ -169,15 +209,15 @@ def _transform_ing_de_checking_csv(
     )
 
 
-def _raise_if_any_currency_is_not_eur(ing_export: AnnotatedLazyFrame) -> None:
-    rows_not_in_eur = ing_export.lazy_frame.filter(
-        pl.any_horizontal(pl.col(_CURRENCY_COLUMNS).ne_missing("EUR"))
-    ).collect()
-    if not rows_not_in_eur.is_empty():
-        raise ValueError(
-            f"{rows_not_in_eur.height} rows are not in EUR in "
-            f"{ing_export.annotations['source_path']}"
-        )
+def _keep_amounts_only_if_in_eur(ing_export: pl.LazyFrame) -> pl.LazyFrame:
+    # The strict cast fails on any other currency. The amounts have to depend on it,
+    # because Polars skips calculations whose result is not used.
+    currencies = (
+        pl.col(_CURRENCY_COLUMNS).fill_null("no currency").cast(pl.Enum(["EUR"]))
+    )
+    return ing_export.with_columns(
+        pl.when(pl.all_horizontal(currencies == "EUR")).then(pl.col("Saldo", "Betrag"))
+    )
 
 
 def _add_new_ing_de_account_column_from_filename(

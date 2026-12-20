@@ -1,4 +1,3 @@
-import warnings
 from collections.abc import Mapping
 
 import polars as pl
@@ -15,20 +14,6 @@ def rename_columns(
     old_to_new_column_names: Mapping[str, str],
 ) -> pl.LazyFrame:
     return lazy_frame.rename(old_to_new_column_names)
-
-
-def reorder_columns(
-    lazy_frame: pl.LazyFrame,
-    column_names_left_to_right: list[str],
-) -> pl.LazyFrame:
-    leading_columns = [pl.col(name) for name in column_names_left_to_right]
-    remaining_columns = pl.all().exclude(*column_names_left_to_right)
-
-    lazy_frame_with_reordered_columns = lazy_frame.select(
-        *leading_columns, remaining_columns
-    )
-
-    return lazy_frame_with_reordered_columns
 
 
 def localize_dates_in_timezone(
@@ -118,7 +103,13 @@ def build_duplicate_transactions_merger(
     columns_to_sort_by: list[str],
 ) -> Transformer:
     def transformer(**files: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
-        no_transactions = pl.LazyFrame(schema=schema)
+        no_transactions = pl.LazyFrame(
+            schema={
+                **schema,
+                OCCURRENCE_COLUMN: pl.Int64,
+                POSITION_IN_DAY_COLUMN: pl.UInt32,
+            }
+        )
         stacked_transactions = pl.concat(
             [no_transactions, *(file.lazy_frame for file in files.values())],
             how="diagonal",
@@ -142,44 +133,15 @@ def build_duplicate_transactions_merger(
     return transformer
 
 
-def build_running_balance_check(
-    *,
-    balance_column: str,
-    change_in_balance: pl.Expr,
-    allow_balance_mismatches: bool,
-) -> Transformer:
-    def transformer(transactions: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
-        data_frame = transactions.lazy_frame.collect()
+def reorder_columns(
+    lazy_frame: pl.LazyFrame,
+    column_names_left_to_right: list[str],
+) -> pl.LazyFrame:
+    leading_columns = [pl.col(name) for name in column_names_left_to_right]
+    remaining_columns = pl.all().exclude(*column_names_left_to_right)
 
-        mismatches = _find_balance_mismatches(
-            data_frame, balance_column, change_in_balance
-        )
-        if not mismatches.is_empty():
-            places = ", ".join(
-                f"{account} on {posting_date:%Y-%m-%d}"
-                for account, posting_date in mismatches.rows()
-            )
-            message = (
-                "Balances don't add up, so a file is missing or a duplicate got "
-                f"through: {places}"
-            )
-            if not allow_balance_mismatches:
-                raise ValueError(message)
-            warnings.warn(message, stacklevel=2)
+    lazy_frame_with_reordered_columns = lazy_frame.select(
+        *leading_columns, remaining_columns
+    )
 
-        return AnnotatedLazyFrame(
-            lazy_frame=data_frame.lazy(), annotations=transactions.annotations
-        )
-
-    return transformer
-
-
-def _find_balance_mismatches(
-    transactions: pl.DataFrame, balance_column: str, change_in_balance: pl.Expr
-) -> pl.DataFrame:
-    previous_balance = pl.col(balance_column).shift(1).over("Account")
-    is_first_of_account = pl.int_range(pl.len()).over("Account") == 0
-    return transactions.filter(
-        ~is_first_of_account
-        & pl.col(balance_column).ne_missing(previous_balance + change_in_balance)
-    ).select("Account", "Posting Date")
+    return lazy_frame_with_reordered_columns
