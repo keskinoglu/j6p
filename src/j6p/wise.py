@@ -23,6 +23,7 @@ from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_col
 
 _TIMEZONE = "Europe/Berlin"
 _DIRECT_PAYMENT_ACCOUNT = "wise_direct_payment"
+_TOP_UP_ACCOUNT = "wise_top_up"
 _TRANSACTION_HISTORY_ACCOUNT = "transaction_history"
 _AMOUNT_WITH_FEE = pl.col("Source Amount (After Fees)") + pl.col(
     "Source Fee Amount"
@@ -70,7 +71,7 @@ def _normalize_wise(
     normalized_transactions = pl.concat(
         [
             _normalize_statements(statement_rows, history),
-            _normalize_direct_payments(
+            _normalize_direct_payments_and_top_ups(
                 statement_rows, statement_periods.lazy_frame, history
             ),
             _normalize_dates_without_statements(
@@ -133,7 +134,7 @@ def _normalize_statements(
     )
 
 
-def _normalize_direct_payments(
+def _normalize_direct_payments_and_top_ups(
     statements: pl.LazyFrame,
     statement_periods: pl.LazyFrame,
     transaction_history: pl.LazyFrame,
@@ -144,7 +145,10 @@ def _normalize_direct_payments(
             pl.col("Direction") == "OUT",
             pl.col("Type") == "TRANSFER",
         )
-        .with_columns(pl.col("Source Currency").alias("Currency"))
+        .with_columns(
+            pl.col("Source Currency").alias("Currency"),
+            pl.lit(_DIRECT_PAYMENT_ACCOUNT).alias("Account"),
+        )
         .join(
             statements, left_on="Statement ID", right_on="TransferWise ID", how="anti"
         ),
@@ -156,6 +160,7 @@ def _normalize_direct_payments(
         )
         .with_columns(
             pl.col("Source Currency").alias("Currency"),
+            pl.lit(_TOP_UP_ACCOUNT).alias("Account"),
             pl.lit("MONEY_ADDED").alias("Type"),
         )
         .join(
@@ -165,16 +170,16 @@ def _normalize_direct_payments(
             how="semi",
         )
     )
-    direct_payments = pl.concat(
+    direct_payments_and_top_ups = pl.concat(
         [payments_paid_by_another_bank, top_ups_converted_on_arrival]
     )
-    money_arriving = direct_payments.with_columns(
+    money_arriving = direct_payments_and_top_ups.with_columns(
         _AMOUNT_WITH_FEE.alias("Amount"),
         pl.lit(None, dtype=pl.Decimal(18, 2)).alias("Fee"),
         _AMOUNT_WITH_FEE.alias("Balance"),
         pl.col("Source Name").alias("Counterparty"),
     )
-    money_leaving = direct_payments.with_columns(
+    money_leaving = direct_payments_and_top_ups.with_columns(
         (-_AMOUNT_WITH_FEE).alias("Amount"),
         pl.col("Source Fee Amount").alias("Fee"),
         pl.lit(0, dtype=pl.Decimal(18, 2)).alias("Balance"),
@@ -186,7 +191,7 @@ def _normalize_direct_payments(
         ),
         posting_date=pl.col("Finished On"),
         institution=pl.lit("Wise"),
-        account=pl.lit(_DIRECT_PAYMENT_ACCOUNT),
+        account=pl.col("Account"),
         currency=pl.col("Currency"),
         amount=pl.col("Amount"),
         fee=pl.col("Fee"),

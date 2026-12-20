@@ -58,6 +58,6 @@ def _mark_remaining_transfers_as_external(
     return AnnotatedLazyFrame(
         lazy_frame=ledger_entries.lazy_frame.with_columns(
             pl.col("Transfer").fill_null("External")
-        ).sort("Posting Date", maintain_order=True),
+        ).sort("Posting Date", descending=True, maintain_order=True),
         annotations=ledger_entries.annotations,
     )

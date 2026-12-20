@@ -118,9 +118,10 @@ def build_balance_filler(*, allow_adjustments: bool) -> Transformer:
                 _build_adjustments(gaps, allow_adjustments=allow_adjustments),
             ]
         ).sort("_row", maintain_order=True)
+        newest_first = transactions_and_adjustments.reverse()
         return AnnotatedLazyFrame(
             lazy_frame=_stop_on_unknown_balance_sources(
-                transactions_and_adjustments.select(_COLUMNS_LEFT_TO_RIGHT)
+                newest_first.select(_COLUMNS_LEFT_TO_RIGHT)
             ),
             annotations={
                 "children": {
