@@ -1,9 +1,11 @@
 from collections.abc import Mapping
 
 import polars as pl
+import polars.selectors as cs
 
 from j6p.data_pipeline import AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Transformer
+from j6p.validation import SourcesDisagree, validate
 
 OCCURRENCE_COLUMN = "_occurrence"
 POSITION_IN_DAY_COLUMN = "_position_in_day"
@@ -98,10 +100,13 @@ def convert_string_to_unsigned_integer(
 
 def build_duplicate_transactions_merger(
     *,
+    source: str,
     schema: pl.Schema,
     columns_to_match: list[str],
     columns_to_sort_by: list[str],
 ) -> Transformer:
+    columns_to_compare = [name for name in schema if name not in columns_to_match]
+
     def transformer(**files: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
         no_transactions = pl.LazyFrame(
             schema={
@@ -114,10 +119,25 @@ def build_duplicate_transactions_merger(
             [no_transactions, *(file.lazy_frame for file in files.values())],
             how="diagonal",
         )
-        # TODO: warn when duplicates disagree; the first file's value wins for now.
+        # The first file's value wins when duplicates disagree.
         merged_transactions = (
             stacked_transactions.group_by(*columns_to_match, OCCURRENCE_COLUMN)
-            .agg(pl.all().drop_nulls().first())
+            .agg(
+                pl.all().drop_nulls().first(),
+                (pl.col(columns_to_compare).drop_nulls().n_unique() > 1).name.suffix(
+                    "_differs"
+                ),
+            )
+            .with_columns(
+                validate(
+                    pl.col(name),
+                    is_problem=pl.col(f"{name}_differs"),
+                    message=f"{source}: {name} differs between files",
+                    category=SourcesDisagree,
+                )
+                for name in columns_to_compare
+            )
+            .drop(cs.ends_with("_differs"))
             .sort(*columns_to_sort_by, POSITION_IN_DAY_COLUMN)
             .drop(POSITION_IN_DAY_COLUMN, OCCURRENCE_COLUMN)
         )

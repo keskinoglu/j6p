@@ -7,14 +7,12 @@ from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor, Loader, Transformer
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
+from j6p.validation import InvalidDataError, MissingBalance, validate
 
 # --- All steps combined ---
 
 
-# TODO: put all pipeline settings in one place:
-# - how strict to be: stop, warn or guess (allow_adjustments is the first of these),
-# - the Polars engine: pl.Config.set_engine_affinity("in-memory") took the ledger from
-#   1.15s to 0.42s, because the default engine is made for very large data.
+# TODO: decide if allow_adjustments belongs in Settings; it is set per bank for now.
 def build_normalized_bank_etl(
     bank_data: Mapping[str, Extractor],
     *,
@@ -137,9 +135,6 @@ def build_balance_filler(*, allow_adjustments: bool) -> Transformer:
 def _reshape_known_balances_as_end_of_day_rows(
     known_balances: pl.LazyFrame, transactions: pl.LazyFrame
 ) -> pl.LazyFrame:
-    # TODO: raise when a known balance disagrees with the bank's own; the bank's is
-    # used for now. A known balance without an account is the total of all accounts in
-    # that currency.
     accounts_without_bank_balances = (
         transactions.group_by(_BALANCE_IDENTIFIERS)
         .agg(pl.col("Balance").is_null().all().alias("_has_no_bank_balances"))
@@ -151,7 +146,9 @@ def _reshape_known_balances_as_end_of_day_rows(
         .dt.replace_time_zone(transactions.collect_schema()["Posting Date"].time_zone)
     )
     return (
-        _fill_in_account_if_currency_has_only_one(known_balances, transactions)
+        _fill_in_account_if_currency_has_only_one(
+            _compare_with_bank_balances(known_balances, transactions), transactions
+        )
         .join(
             accounts_without_bank_balances,
             on=_BALANCE_IDENTIFIERS,
@@ -164,6 +161,47 @@ def _reshape_known_balances_as_end_of_day_rows(
             pl.lit(0).cast(_MONEY).alias("Amount"),
             "Balance",
         )
+    )
+
+
+def _compare_with_bank_balances(
+    known_balances: pl.LazyFrame, transactions: pl.LazyFrame
+) -> pl.LazyFrame:
+    # A known balance without an account is the total of all accounts in that currency.
+    is_same_account = pl.col("Account").is_null() | (
+        pl.col("Account") == pl.col("_bank_account")
+    )
+    is_on_or_before = pl.col("_bank_date") <= pl.col("Date")
+    numbered_known_balances = known_balances.with_row_index("_known_balance")
+    bank_balances = (
+        numbered_known_balances.join(
+            transactions.filter(pl.col("Balance").is_not_null()).select(
+                "Institution",
+                "Currency",
+                pl.col("Account").alias("_bank_account"),
+                pl.col("Posting Date").dt.date().alias("_bank_date"),
+                pl.col("Balance").alias("_bank_balance"),
+            ),
+            on=["Institution", "Currency"],
+            maintain_order="right",
+        )
+        .filter(is_same_account & is_on_or_before)
+        .group_by("_known_balance", "_bank_account", maintain_order=True)
+        .agg(pl.col("_bank_balance").last())
+        .group_by("_known_balance")
+        .agg(pl.col("_bank_balance").sum())
+    )
+    return (
+        numbered_known_balances.join(bank_balances, on="_known_balance", how="left")
+        .with_columns(
+            validate(
+                pl.col("Balance"),
+                is_problem=pl.col("Balance") != pl.col("_bank_balance"),
+                message="A balance in known_balances.csv differs from the bank's own",
+                category=InvalidDataError,
+            )
+        )
+        .drop("_known_balance", "_bank_balance")
     )
 
 
@@ -210,7 +248,8 @@ def _count_balances_from_newest_to_oldest(
     starting_balance_of_previous_given = starting_balance.forward_fill().over(
         _BALANCE_IDENTIFIERS
     )
-    # TODO: warn when the start is assumed to be 0.
+    # TODO: let the balance end at 0 instead, for old Wise currencies that were emptied
+    # but have no statements to prove it.
     counted_balance = total_so_far + pl.coalesce(
         starting_balance_of_next_given, starting_balance_of_previous_given, pl.lit(0)
     )
@@ -229,6 +268,14 @@ def _count_balances_from_newest_to_oldest(
         .otherwise(pl.lit("assumed"))
         .alias("Balance Source"),
         missing_amount.fill_null(0).cast(_MONEY).alias("_missing_amount"),
+    ).with_columns(
+        validate(
+            pl.col("Balance"),
+            is_problem=pl.col("Balance Source") == "assumed",
+            message="No balance is known for the rows with Balance Source 'assumed', "
+            "so they are counted from 0",
+            category=MissingBalance,
+        )
     )
 
 

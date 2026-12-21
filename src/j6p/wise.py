@@ -4,7 +4,6 @@ from pathlib import Path
 
 import polars as pl
 
-from j6p.checks import stop_if_columns_changed
 from j6p.common_transformations import (
     build_duplicate_transactions_merger,
     localize_dates_in_timezone,
@@ -18,6 +17,14 @@ from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
 from j6p.data_pipeline.transformers import stack
 from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
+from j6p.validation import (
+    InvalidDataError,
+    SourcesDisagree,
+    UnknownType,
+    stop_if_columns_changed,
+    validate,
+    warn_about_unused_files,
+)
 
 # --- Normalized: statements and transaction history combined ---
 
@@ -61,23 +68,20 @@ def _normalize_wise(
     transaction_history: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     # TODO: warn about
-    # - dates that only one of the two sources covers,
     # - transaction history from before the statements begin, because their opening
     #   balance already includes it,
     # - a move between jars with only one side, because a statement is missing,
-    # - rows in the transaction history that are not in the statements.
+    # - rows in the transaction history that are not in the statements; only a gap in
+    #   the middle of a statement is noticed, because its balances don't add up.
     # Both are used several times below; without cache() Polars rereads their files.
     statement_rows = statements.lazy_frame.cache()
     history = _add_statement_ids_and_types(transaction_history.lazy_frame).cache()
+    periods = _compare_with_end_of_history(statement_periods.lazy_frame, history)
     normalized_transactions = pl.concat(
         [
             _normalize_statements(statement_rows, history),
-            _normalize_direct_payments_and_top_ups(
-                statement_rows, statement_periods.lazy_frame, history
-            ),
-            _normalize_dates_without_statements(
-                statement_rows, statement_periods.lazy_frame, history
-            ),
+            _normalize_direct_payments_and_top_ups(statement_rows, periods, history),
+            _normalize_dates_without_statements(statement_rows, periods, history),
         ]
     )
     return AnnotatedLazyFrame(
@@ -92,10 +96,39 @@ def _normalize_wise(
     )
 
 
+def _compare_with_end_of_history(
+    statement_periods: pl.LazyFrame, transaction_history: pl.LazyFrame
+) -> pl.LazyFrame:
+    end_of_history = transaction_history.select(
+        pl.col("Finished On").max().dt.date().alias("_end_of_history")
+    )
+    return (
+        statement_periods.join(end_of_history, how="cross", maintain_order="left")
+        .with_columns(
+            validate(
+                pl.col("To"),
+                is_problem=pl.col("To") > pl.col("_end_of_history"),
+                message="Wise: the statements are newer than the transaction history, "
+                "so direct payments may be missing",
+                category=SourcesDisagree,
+            )
+        )
+        .drop("_end_of_history")
+    )
+
+
 def _add_statement_ids_and_types(transaction_history: pl.LazyFrame) -> pl.LazyFrame:
+    type_in_id = pl.col("ID").str.extract(r"^([A-Z_]+)")
     return transaction_history.with_columns(
         pl.col("Finished On").dt.convert_time_zone(_TIMEZONE),
-        pl.col("ID").str.extract(r"^([A-Z_]+)").alias("Type"),
+        validate(
+            type_in_id,
+            is_problem=~type_in_id.is_in(
+                _KNOWN_TRANSACTION_HISTORY_TYPES, nulls_equal=True
+            ),
+            message="Unknown type in the IDs of the Wise transaction history",
+            category=UnknownType,
+        ).alias("Type"),
         # The statements call CARD_TRANSACTION-123 just CARD-123.
         pl.col("ID").str.replace("_TRANSACTION-", "-").alias("Statement ID"),
     )
@@ -129,7 +162,14 @@ def _normalize_statements(
         amount=pl.col("Amount"),
         fee=fee,
         bank_balance=pl.col("Running Balance"),
-        bank_type=pl.col("Transaction Details Type"),
+        bank_type=validate(
+            pl.col("Transaction Details Type"),
+            is_problem=~pl.col("Transaction Details Type").is_in(
+                _KNOWN_STATEMENT_TYPES
+            ),
+            message="Unknown Transaction Details Type in the Wise statements",
+            category=UnknownType,
+        ),
         counterparty=pl.coalesce("Payer Name", "Payee Name", "Merchant"),
         description=pl.col("Description"),
     )
@@ -321,6 +361,16 @@ def _mark_dates_with_statements(
 # --- Statements: every change to a balance ---
 
 
+_KNOWN_STATEMENT_TYPES = [
+    "CARD",
+    "CARD_ORDER_CHECKOUT",
+    "CONVERSION",
+    "DEPOSIT",
+    "DIRECT_DEBIT",
+    "MONEY_ADDED",
+    "TRANSFER",
+    "UNKNOWN",
+]
 _STATEMENT_EXPORT_COLUMNS = [
     "TransferWise ID",
     "Date",
@@ -376,14 +426,18 @@ _STATEMENT_PERIODS_SCHEMA = pl.Schema(
 
 
 def build_wise_statements_etl(folder: Path, *, loader: Loader) -> ETL:
-    # TODO: warn about files in the folder that are not read, and if there are none.
+    # TODO: warn if there are no files.
     csv_paths = _find_statement_paths(folder)
+    warn_about_unused_files(
+        folder, used_paths=[*csv_paths, *_find_transaction_history_paths(folder)]
+    )
     return ETL(
         extractors={
             str(path.relative_to(folder)): _build_wise_statement_csv_etl(path)
             for path in csv_paths
         },
         transformer=build_duplicate_transactions_merger(
+            source="Wise statements",
             schema=_STATEMENTS_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_STATEMENT_ROW,
             columns_to_sort_by=["Account", "Date Time"],
@@ -487,6 +541,16 @@ def _find_statement_paths(folder: Path) -> list[Path]:
 # --- Transaction history: every payment and its fee, but no balances ---
 
 
+_KNOWN_TRANSACTION_HISTORY_TYPES = [
+    "BALANCE_CASHBACK",
+    "BALANCE_TRANSACTION",
+    "CARD_ORDER",
+    "CARD_TRANSACTION",
+    "DIRECT_DEBIT_TRANSACTION",
+    "OPERATIONAL_TRANSACTION",
+    "SEND_ORDER",
+    "TRANSFER",
+]
 _TRANSACTION_HISTORY_EXPORT_COLUMNS = [
     "ID",
     "Status",
@@ -542,7 +606,7 @@ def build_wise_transaction_history_etl(folder: Path, *, loader: Loader) -> ETL:
     # TODO: find the latest version without relying on file names.
     # TODO: warn if there are no files.
     csv_paths = sorted(
-        folder.rglob("*transaction-history*.csv", case_sensitive=False),
+        _find_transaction_history_paths(folder),
         key=lambda path: path.name,
         reverse=True,
     )
@@ -552,6 +616,7 @@ def build_wise_transaction_history_etl(folder: Path, *, loader: Loader) -> ETL:
             for path in csv_paths
         },
         transformer=build_duplicate_transactions_merger(
+            source="Wise transaction history",
             schema=_TRANSACTION_HISTORY_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION_HISTORY_ROW,
             columns_to_sort_by=["Finished On"],
@@ -571,13 +636,29 @@ def _build_wise_transaction_history_csv_etl(path: Path) -> ETL:
 def _transform_wise_transaction_history_csv(
     transaction_history: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
-    # TODO: warn about unknown statuses; they are dropped for now.
+    file_name = transaction_history.annotations["source_path"].name
+    known_statuses = ["COMPLETED", "REFUNDED", "CANCELLED"]
+    status = validate(
+        pl.col("Status"),
+        is_problem=~pl.col("Status").is_in(known_statuses, nulls_equal=True),
+        message=f"Unknown Status in {file_name}",
+        category=InvalidDataError,
+    )
+    direction = validate(
+        pl.col("Direction"),
+        is_problem=~pl.col("Direction").is_in(
+            ["IN", "OUT", "NEUTRAL"], nulls_equal=True
+        ),
+        message=f"Unknown Direction in {file_name}",
+        category=InvalidDataError,
+    )
     settled_transactions = (
         stop_if_columns_changed(
             transaction_history.lazy_frame,
             expected_columns=_TRANSACTION_HISTORY_EXPORT_COLUMNS,
         )
-        .filter(pl.col("Status").is_in(["COMPLETED", "REFUNDED"]))
+        .filter(status.is_in(["COMPLETED", "REFUNDED"]))
+        .with_columns(direction)
         .drop("Batch", "Target fee amount", "Target fee currency")
     )
     lazy_frame_with_title_case_column_names = rename_columns(
@@ -622,3 +703,7 @@ def _transform_wise_transaction_history_csv(
         lazy_frame=lazy_frame_with_occurrences,
         annotations=transaction_history.annotations,
     )
+
+
+def _find_transaction_history_paths(folder: Path) -> list[Path]:
+    return sorted(folder.rglob("*transaction-history*.csv", case_sensitive=False))

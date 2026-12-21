@@ -7,7 +7,6 @@ from typing import NamedTuple
 import polars as pl
 import pymupdf
 
-from j6p.checks import stop_if_columns_changed
 from j6p.common_transformations import (
     build_duplicate_transactions_merger,
     convert_string_to_unsigned_integer,
@@ -23,6 +22,13 @@ from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.extractors import csv_reader, json_reader
 from j6p.data_pipeline.loaders import return_only
 from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
+from j6p.validation import (
+    InvalidDataError,
+    UnknownType,
+    stop_if_columns_changed,
+    validate,
+    warn_about_unused_files,
+)
 
 # --- Checking: normalized ---
 
@@ -43,6 +49,9 @@ def build_normalized_schwab_checking_etl(
         allow_adjustments=allow_adjustments,
         loader=loader,
     )
+
+
+_KNOWN_TYPES = ["ACH", "ATM", "CREDIT", "DEBIT", "INTADJUST", "TRANSFER", "VISA"]
 
 
 def _normalize_schwab_checking(
@@ -67,7 +76,12 @@ def _normalize_schwab_checking(
         - pl.col("Withdrawal (USD)").fill_null(0),
         fee=pl.lit(None),
         bank_balance=pl.col("Balance (USD)"),
-        bank_type=pl.col("Type"),
+        bank_type=validate(
+            pl.col("Type"),
+            is_problem=~pl.col("Type").is_in(_KNOWN_TYPES),
+            message="Unknown Type in Schwab checking",
+            category=UnknownType,
+        ),
         counterparty=description_with_statement_text,
         description=pl.col("Description"),
     )
@@ -109,6 +123,9 @@ def build_schwab_checking_etl(folder: Path, *, loader: Loader) -> ETL:
     statement_paths = sorted(folder.glob("*.pdf", case_sensitive=False))
     if not (json_paths or csv_paths or statement_paths):
         raise FileNotFoundError(f"No Schwab JSON, CSV or PDF files in {folder}")
+    warn_about_unused_files(
+        folder, used_paths=[*json_paths, *csv_paths, *statement_paths]
+    )
 
     return ETL(
         extractors={
@@ -130,6 +147,7 @@ def build_schwab_checking_etl(folder: Path, *, loader: Loader) -> ETL:
             },
         },
         transformer=build_duplicate_transactions_merger(
+            source="Schwab checking",
             schema=_CHECKING_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
             columns_to_sort_by=["Account", "Posting Date"],
@@ -159,10 +177,10 @@ _BROKERAGE_SCHEMA = pl.Schema(
 
 
 def build_schwab_brokerage_etl(folder: Path, *, loader: Loader) -> ETL:
-    # TODO: warn about files other than JSON; they are not read for now.
     json_paths = sorted(folder.glob("*.json", case_sensitive=False))
     if not json_paths:
         raise FileNotFoundError(f"No Schwab brokerage JSON files in {folder}")
+    warn_about_unused_files(folder, used_paths=json_paths)
 
     return ETL(
         extractors={
@@ -170,6 +188,7 @@ def build_schwab_brokerage_etl(folder: Path, *, loader: Loader) -> ETL:
             for path in json_paths
         },
         transformer=build_duplicate_transactions_merger(
+            source="Schwab brokerage",
             schema=_BROKERAGE_SCHEMA,
             columns_to_match=_BROKERAGE_SCHEMA.names(),
             columns_to_sort_by=["Account", "Posting Date"],
@@ -239,13 +258,18 @@ def build_schwab_banking_csv_etl(path: Path, *, loader: Loader) -> ETL:
 def transform_schwab_banking_csv(
     schwab_export: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
-    # TODO: warn about unknown statuses; they are dropped for now.
+    status = validate(
+        pl.col("Status"),
+        is_problem=pl.col("Status").ne_missing("Posted"),
+        message=f"Unknown Status in {schwab_export.annotations['source_path'].name}",
+        category=InvalidDataError,
+    )
     posted_transactions = (
         stop_if_columns_changed(
             schwab_export.lazy_frame,
             expected_columns=["Status", *_CHECKING_EXPORT_COLUMNS],
         )
-        .filter(pl.col("Status") == "Posted")
+        .filter(status == "Posted")
         .drop("Status")
     )
     cleaned_transactions = _clean_posted_transactions(

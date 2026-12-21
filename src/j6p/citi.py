@@ -3,7 +3,6 @@ from pathlib import Path
 
 import polars as pl
 
-from j6p.checks import stop_if_columns_changed
 from j6p.common_transformations import (
     build_duplicate_transactions_merger,
     convert_usd_string_to_decimal,
@@ -17,6 +16,12 @@ from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
 from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
+from j6p.validation import (
+    InvalidDataError,
+    stop_if_columns_changed,
+    validate,
+    warn_about_unused_files,
+)
 
 # --- Checking: normalized ---
 
@@ -87,12 +92,14 @@ def build_citi_checking_etl(folder: Path, *, loader: Loader) -> ETL:
     csv_paths = sorted(folder.glob("*.csv", case_sensitive=False))
     if not csv_paths:
         raise FileNotFoundError(f"No Citi CSV files in {folder}")
+    warn_about_unused_files(folder, used_paths=csv_paths)
 
     return ETL(
         extractors={
             path.name: _build_citi_checking_csv_etl(path) for path in csv_paths
         },
         transformer=build_duplicate_transactions_merger(
+            source="Citi",
             schema=_CHECKING_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
             columns_to_sort_by=["Account", "Posting Date"],
@@ -119,12 +126,17 @@ def _build_citi_checking_csv_etl(path: Path) -> ETL:
 def _transform_citi_checking_csv(
     citi_export: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
-    # TODO: warn about unknown statuses; they are dropped for now.
+    status = validate(
+        pl.col("Status"),
+        is_problem=pl.col("Status").ne_missing("Cleared"),
+        message=f"Unknown Status in {citi_export.annotations['source_path'].name}",
+        category=InvalidDataError,
+    )
     cleared_transactions = (
         stop_if_columns_changed(
             citi_export.lazy_frame, expected_columns=_EXPORT_COLUMNS
         )
-        .filter(pl.col("Status") == "Cleared")
+        .filter(status == "Cleared")
         .drop("Status")
     )
     lazy_frame_with_consistent_column_names = rename_columns(

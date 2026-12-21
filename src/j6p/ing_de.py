@@ -3,7 +3,6 @@ from pathlib import Path
 
 import polars as pl
 
-from j6p.checks import stop_if_columns_changed
 from j6p.common_transformations import (
     build_duplicate_transactions_merger,
     localize_dates_in_timezone,
@@ -15,6 +14,12 @@ from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.loaders import return_only
 from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
+from j6p.validation import (
+    UnknownType,
+    stop_if_columns_changed,
+    validate,
+    warn_about_unused_files,
+)
 
 # --- Checking: normalized ---
 
@@ -88,12 +93,14 @@ def build_ing_de_checking_etl(folder: Path, *, loader: Loader) -> ETL:
     csv_paths = sorted(folder.glob("*.csv", case_sensitive=False))
     if not csv_paths:
         raise FileNotFoundError(f"No ING CSV files in {folder}")
+    warn_about_unused_files(folder, used_paths=csv_paths)
 
     return ETL(
         extractors={
             path.name: _build_ing_de_checking_csv_etl(path) for path in csv_paths
         },
         transformer=build_duplicate_transactions_merger(
+            source="ING",
             schema=_CHECKING_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
             columns_to_sort_by=["Account", "Posting Date"],
@@ -193,7 +200,14 @@ def _transform_ing_de_checking_csv(
     )
     lazy_frame_with_english_transaction_types = (
         lazy_frame_with_english_column_names.with_columns(
-            pl.col("Transaction Type").replace(_GERMAN_TO_ENGLISH_TRANSACTION_TYPES)
+            validate(
+                pl.col("Transaction Type"),
+                is_problem=~pl.col("Transaction Type").is_in(
+                    list(_GERMAN_TO_ENGLISH_TRANSACTION_TYPES)
+                ),
+                message="Unknown Transaction Type in ING",
+                category=UnknownType,
+            ).replace(_GERMAN_TO_ENGLISH_TRANSACTION_TYPES)
         )
     )
     lazy_frame_with_account = _add_new_ing_de_account_column_from_filename(
