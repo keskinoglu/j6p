@@ -3,6 +3,7 @@ from pathlib import Path
 
 import polars as pl
 
+from j6p.checks import stop_if_columns_changed
 from j6p.common_transformations import (
     build_duplicate_transactions_merger,
     localize_dates_in_timezone,
@@ -27,7 +28,7 @@ def build_normalized_ing_de_checking_etl(
     allow_adjustments: bool = False,
 ) -> ETL:
     return build_normalized_bank_etl(
-        {"transactions": ing_de_checking},
+        {"transactions_from_all_files": ing_de_checking},
         normalizer=_normalize_ing_de_checking,
         known_balances=known_balances,
         internal_counterparties=internal_counterparties,
@@ -37,10 +38,10 @@ def build_normalized_ing_de_checking_etl(
 
 
 def _normalize_ing_de_checking(
-    transactions: AnnotatedLazyFrame,
+    transactions_from_all_files: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     normalized_transactions = select_normalized_columns(
-        transactions.lazy_frame,
+        transactions_from_all_files.lazy_frame,
         posting_date=pl.col("Posting Date"),
         institution=pl.lit("ING"),
         account=pl.col("Account"),
@@ -53,7 +54,8 @@ def _normalize_ing_de_checking(
         description=pl.col("Description"),
     )
     return AnnotatedLazyFrame(
-        lazy_frame=normalized_transactions, annotations=transactions.annotations
+        lazy_frame=normalized_transactions,
+        annotations=transactions_from_all_files.annotations,
     )
 
 
@@ -106,6 +108,8 @@ def build_ing_de_checking_etl(folder: Path, *, loader: Loader) -> ETL:
 _HEADER_PREFIX = "Buchung;"
 _ENCODING = "latin-1"
 _CURRENCY_COLUMNS = ["Währung", "Währung_duplicated_0"]
+# ING only includes these if they were chosen when exporting.
+_OPTIONAL_COLUMNS = ["Notiz", "Referenz"]
 _GERMAN_TO_ENGLISH_COLUMN_NAMES = {
     "Buchung": "Posting Date",
     "Wertstellungsdatum": "Value Date",
@@ -117,6 +121,16 @@ _GERMAN_TO_ENGLISH_COLUMN_NAMES = {
     "Saldo": "Balance (EUR)",
     "Betrag": "Amount (EUR)",
 }
+_REQUIRED_COLUMNS = [
+    "Buchung",
+    "Wertstellungsdatum",
+    "Auftraggeber/Empfänger",
+    "Buchungstext",
+    "Verwendungszweck",
+    "Saldo",
+    "Betrag",
+    *_CURRENCY_COLUMNS,
+]
 _GERMAN_TO_ENGLISH_TRANSACTION_TYPES = {
     "Lastschrift": "Direct debit",
     "Gutschrift": "Credit",
@@ -165,18 +179,17 @@ def _count_lines_before_header(path: Path) -> int:
 def _transform_ing_de_checking_csv(
     ing_export: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
+    lazy_frame_with_all_columns = stop_if_columns_changed(
+        ing_export.lazy_frame,
+        expected_columns=_REQUIRED_COLUMNS,
+        optional_columns=_OPTIONAL_COLUMNS,
+    )
     lazy_frame_without_currencies = _keep_amounts_only_if_in_eur(
-        ing_export.lazy_frame
+        lazy_frame_with_all_columns
     ).drop(_CURRENCY_COLUMNS)
-    # ING only includes Notiz and Referenz if they were chosen when exporting.
-    present_columns = lazy_frame_without_currencies.collect_schema().names()
     lazy_frame_with_english_column_names = rename_columns(
         lazy_frame_without_currencies,
-        old_to_new_column_names={
-            german: english
-            for german, english in _GERMAN_TO_ENGLISH_COLUMN_NAMES.items()
-            if german in present_columns
-        },
+        old_to_new_column_names=_GERMAN_TO_ENGLISH_COLUMN_NAMES,
     )
     lazy_frame_with_english_transaction_types = (
         lazy_frame_with_english_column_names.with_columns(

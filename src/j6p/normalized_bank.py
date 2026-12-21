@@ -31,7 +31,7 @@ def build_normalized_bank_etl(
     )
     transactions_with_balances = ETL(
         extractors={
-            "transactions": normalized_transactions,
+            "normalized_transactions": normalized_transactions,
             "known_balances": known_balances,
         },
         transformer=build_balance_filler(allow_adjustments=allow_adjustments),
@@ -39,7 +39,7 @@ def build_normalized_bank_etl(
     )
     return ETL(
         extractors={
-            "transactions": transactions_with_balances,
+            "transactions_with_balances": transactions_with_balances,
             "internal_counterparties": internal_counterparties,
         },
         transformer=mark_internal_transfers,
@@ -102,9 +102,9 @@ _COLUMNS_LEFT_TO_RIGHT = [
 
 def build_balance_filler(*, allow_adjustments: bool) -> Transformer:
     def transformer(
-        transactions: AnnotatedLazyFrame, known_balances: AnnotatedLazyFrame
+        normalized_transactions: AnnotatedLazyFrame, known_balances: AnnotatedLazyFrame
     ) -> AnnotatedLazyFrame:
-        transaction_rows = transactions.lazy_frame.cache()
+        transaction_rows = normalized_transactions.lazy_frame.cache()
         known_balance_rows = _reshape_known_balances_as_end_of_day_rows(
             known_balances.lazy_frame, transaction_rows
         )
@@ -125,7 +125,7 @@ def build_balance_filler(*, allow_adjustments: bool) -> Transformer:
             ),
             annotations={
                 "children": {
-                    "transactions": transactions.annotations,
+                    "normalized_transactions": normalized_transactions.annotations,
                     "known_balances": known_balances.annotations,
                 }
             },
@@ -292,9 +292,12 @@ _TYPES_FOR_OWN_MOVES = {
 
 
 def mark_internal_transfers(
-    transactions: AnnotatedLazyFrame, internal_counterparties: AnnotatedLazyFrame
+    transactions_with_balances: AnnotatedLazyFrame,
+    internal_counterparties: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
-    numbered_transactions = transactions.lazy_frame.with_row_index("_row").cache()
+    numbered_transactions = transactions_with_balances.lazy_frame.with_row_index(
+        "_row"
+    ).cache()
     transactions_in_list = _select_transactions_with_a_name_in_list(
         numbered_transactions, _parse_names(internal_counterparties.lazy_frame)
     )
@@ -315,7 +318,7 @@ def mark_internal_transfers(
         lazy_frame=transactions_with_transfer,
         annotations={
             "children": {
-                "transactions": transactions.annotations,
+                "transactions_with_balances": transactions_with_balances.annotations,
                 "internal_counterparties": internal_counterparties.annotations,
             }
         },

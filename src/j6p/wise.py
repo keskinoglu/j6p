@@ -4,6 +4,7 @@ from pathlib import Path
 
 import polars as pl
 
+from j6p.checks import stop_if_columns_changed
 from j6p.common_transformations import (
     build_duplicate_transactions_merger,
     localize_dates_in_timezone,
@@ -320,6 +321,31 @@ def _mark_dates_with_statements(
 # --- Statements: every change to a balance ---
 
 
+_STATEMENT_EXPORT_COLUMNS = [
+    "TransferWise ID",
+    "Date",
+    "Date Time",
+    "Amount",
+    "Currency",
+    "Description",
+    "Payment Reference",
+    "Running Balance",
+    "Exchange From",
+    "Exchange To",
+    "Exchange Rate",
+    "Payer Name",
+    "Payee Name",
+    "Payee Account Number",
+    "Merchant",
+    "Card Last Four Digits",
+    "Card Holder Full Name",
+    "Attachment",
+    "Note",
+    "Total fees",
+    "Exchange To Amount",
+    "Transaction Type",
+    "Transaction Details Type",
+]
 _COLUMNS_IDENTIFYING_A_STATEMENT_ROW = [
     "Account",
     "TransferWise ID",
@@ -376,9 +402,9 @@ def _build_wise_statement_csv_etl(path: Path) -> ETL:
 
 def _transform_wise_statement_csv(statement: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
     account, *_ = _parse_statement_file_name(statement.annotations["source_path"])
-    lazy_frame_with_account = statement.lazy_frame.with_columns(
-        pl.lit(account).alias("Account")
-    )
+    lazy_frame_with_account = stop_if_columns_changed(
+        statement.lazy_frame, expected_columns=_STATEMENT_EXPORT_COLUMNS
+    ).with_columns(pl.lit(account).alias("Account"))
     lazy_frame_with_localized_dates = localize_dates_in_timezone(
         lazy_frame_with_account,
         columns=["Date Time"],
@@ -461,6 +487,29 @@ def _find_statement_paths(folder: Path) -> list[Path]:
 # --- Transaction history: every payment and its fee, but no balances ---
 
 
+_TRANSACTION_HISTORY_EXPORT_COLUMNS = [
+    "ID",
+    "Status",
+    "Direction",
+    "Created on",
+    "Finished on",
+    "Source fee amount",
+    "Source fee currency",
+    "Target fee amount",
+    "Target fee currency",
+    "Source name",
+    "Source amount (after fees)",
+    "Source currency",
+    "Target name",
+    "Target amount (after fees)",
+    "Target currency",
+    "Exchange rate",
+    "Reference",
+    "Batch",
+    "Created by",
+    "Category",
+    "Note",
+]
 # Wise reuses an ID when one card payment draws on several currencies.
 _COLUMNS_IDENTIFYING_A_TRANSACTION_HISTORY_ROW = ["ID", "Source Currency"]
 _TRANSACTION_HISTORY_SCHEMA = pl.Schema(
@@ -523,9 +572,14 @@ def _transform_wise_transaction_history_csv(
     transaction_history: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     # TODO: warn about unknown statuses; they are dropped for now.
-    settled_transactions = transaction_history.lazy_frame.filter(
-        pl.col("Status").is_in(["COMPLETED", "REFUNDED"])
-    ).drop("Batch", "Target fee amount", "Target fee currency")
+    settled_transactions = (
+        stop_if_columns_changed(
+            transaction_history.lazy_frame,
+            expected_columns=_TRANSACTION_HISTORY_EXPORT_COLUMNS,
+        )
+        .filter(pl.col("Status").is_in(["COMPLETED", "REFUNDED"]))
+        .drop("Batch", "Target fee amount", "Target fee currency")
+    )
     lazy_frame_with_title_case_column_names = rename_columns(
         settled_transactions,
         old_to_new_column_names={

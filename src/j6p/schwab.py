@@ -7,6 +7,7 @@ from typing import NamedTuple
 import polars as pl
 import pymupdf
 
+from j6p.checks import stop_if_columns_changed
 from j6p.common_transformations import (
     build_duplicate_transactions_merger,
     convert_string_to_unsigned_integer,
@@ -35,7 +36,7 @@ def build_normalized_schwab_checking_etl(
     allow_adjustments: bool = False,
 ) -> ETL:
     return build_normalized_bank_etl(
-        {"transactions": schwab_checking},
+        {"transactions_from_all_files": schwab_checking},
         normalizer=_normalize_schwab_checking,
         known_balances=known_balances,
         internal_counterparties=internal_counterparties,
@@ -45,7 +46,7 @@ def build_normalized_schwab_checking_etl(
 
 
 def _normalize_schwab_checking(
-    transactions: AnnotatedLazyFrame,
+    transactions_from_all_files: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     # TODO: warn about deposits and withdrawals without statement text; the exports
     # don't say who the other side is, so they are marked External for now.
@@ -57,7 +58,7 @@ def _normalize_schwab_checking(
         ignore_nulls=True,
     )
     normalized_transactions = select_normalized_columns(
-        transactions.lazy_frame,
+        transactions_from_all_files.lazy_frame,
         posting_date=pl.col("Posting Date"),
         institution=pl.lit("Schwab"),
         account=pl.col("Account"),
@@ -71,7 +72,8 @@ def _normalize_schwab_checking(
         description=pl.col("Description"),
     )
     return AnnotatedLazyFrame(
-        lazy_frame=normalized_transactions, annotations=transactions.annotations
+        lazy_frame=normalized_transactions,
+        annotations=transactions_from_all_files.annotations,
     )
 
 
@@ -179,6 +181,24 @@ def build_schwab_brokerage_etl(folder: Path, *, loader: Loader) -> ETL:
 # --- Checking: JSON and CSV exports ---
 
 
+_CHECKING_JSON_KEYS = [
+    "FromDate",
+    "ToDate",
+    "PendingTransactions",
+    "PostedTransactions",
+    "TotalPendingCheckAndOtherCredit",
+]
+_CHECKING_EXPORT_COLUMNS = [
+    "Date",
+    "Type",
+    "CheckNumber",
+    "Description",
+    "Withdrawal",
+    "Deposit",
+    "RunningBalance",
+]
+
+
 def build_schwab_banking_json_etl(path: Path, *, loader: Loader) -> ETL:
     return ETL(
         extractors={"schwab_export": json_reader(path)},
@@ -191,10 +211,17 @@ def transform_schwab_banking_json(
     schwab_export: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     posted_transactions = _extract_records_under_key(
-        schwab_export.lazy_frame, key="PostedTransactions"
+        stop_if_columns_changed(
+            schwab_export.lazy_frame, expected_columns=_CHECKING_JSON_KEYS
+        ),
+        key="PostedTransactions",
+    )
+    posted_transactions_with_known_columns = stop_if_columns_changed(
+        posted_transactions, expected_columns=_CHECKING_EXPORT_COLUMNS
     )
     cleaned_transactions = _clean_posted_transactions(
-        posted_transactions, source_path=schwab_export.annotations["source_path"]
+        posted_transactions_with_known_columns,
+        source_path=schwab_export.annotations["source_path"],
     )
     return AnnotatedLazyFrame(
         lazy_frame=cleaned_transactions, annotations=schwab_export.annotations
@@ -213,9 +240,14 @@ def transform_schwab_banking_csv(
     schwab_export: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     # TODO: warn about unknown statuses; they are dropped for now.
-    posted_transactions = schwab_export.lazy_frame.filter(
-        pl.col("Status") == "Posted"
-    ).drop("Status")
+    posted_transactions = (
+        stop_if_columns_changed(
+            schwab_export.lazy_frame,
+            expected_columns=["Status", *_CHECKING_EXPORT_COLUMNS],
+        )
+        .filter(pl.col("Status") == "Posted")
+        .drop("Status")
+    )
     cleaned_transactions = _clean_posted_transactions(
         posted_transactions, source_path=schwab_export.annotations["source_path"]
     )
@@ -281,6 +313,26 @@ def _clean_posted_transactions(
 # --- Brokerage: JSON exports ---
 
 
+_BROKERAGE_JSON_KEYS = [
+    "FromDate",
+    "ToDate",
+    "TotalTransactionsAmount",
+    "TotalFeesAndCommAmount",
+    "BrokerageTransactions",
+]
+_BROKERAGE_EXPORT_COLUMNS = [
+    "Date",
+    "Action",
+    "Symbol",
+    "Description",
+    "Quantity",
+    "Price",
+    "Fees & Comm",
+    "Amount",
+    "AcctgRuleCd",
+]
+
+
 def build_schwab_brokerage_json_etl(path: Path, *, loader: Loader) -> ETL:
     return ETL(
         extractors={"schwab_export": json_reader(path)},
@@ -293,10 +345,15 @@ def transform_schwab_brokerage_json(
     schwab_export: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     brokerage_transactions = _extract_records_under_key(
-        schwab_export.lazy_frame, key="BrokerageTransactions"
+        stop_if_columns_changed(
+            schwab_export.lazy_frame, expected_columns=_BROKERAGE_JSON_KEYS
+        ),
+        key="BrokerageTransactions",
     )
     lazy_frame_with_spelled_out_column_names = rename_columns(
-        brokerage_transactions,
+        stop_if_columns_changed(
+            brokerage_transactions, expected_columns=_BROKERAGE_EXPORT_COLUMNS
+        ),
         old_to_new_column_names={
             "Fees & Comm": "Fees & Commissions",
             "AcctgRuleCd": "Accounting Rule Code",
@@ -592,6 +649,7 @@ def _share_baseline(word: _Word, other_word: _Word) -> bool:
     return abs(word.y1 - other_word.y1) < half_word_height
 
 
+# TODO: stop when no line has the expected headers; the statement then gives no rows.
 def _find_activity_rows(
     lines_per_page: list[list[_Line]],
 ) -> list[_ActivityRow]:

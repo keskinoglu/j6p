@@ -3,6 +3,7 @@ from pathlib import Path
 
 import polars as pl
 
+from j6p.checks import stop_if_columns_changed
 from j6p.common_transformations import (
     build_duplicate_transactions_merger,
     convert_usd_string_to_decimal,
@@ -29,7 +30,7 @@ def build_normalized_citi_checking_etl(
     allow_adjustments: bool = False,
 ) -> ETL:
     return build_normalized_bank_etl(
-        {"transactions": citi_checking},
+        {"transactions_from_all_files": citi_checking},
         normalizer=_normalize_citi_checking,
         known_balances=known_balances,
         internal_counterparties=internal_counterparties,
@@ -39,10 +40,10 @@ def build_normalized_citi_checking_etl(
 
 
 def _normalize_citi_checking(
-    transactions: AnnotatedLazyFrame,
+    transactions_from_all_files: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     normalized_transactions = select_normalized_columns(
-        transactions.lazy_frame,
+        transactions_from_all_files.lazy_frame,
         posting_date=pl.col("Posting Date"),
         institution=pl.lit("Citi"),
         account=pl.col("Account"),
@@ -56,7 +57,8 @@ def _normalize_citi_checking(
         description=pl.col("Description"),
     )
     return AnnotatedLazyFrame(
-        lazy_frame=normalized_transactions, annotations=transactions.annotations
+        lazy_frame=normalized_transactions,
+        annotations=transactions_from_all_files.annotations,
     )
 
 
@@ -102,6 +104,9 @@ def build_citi_checking_etl(folder: Path, *, loader: Loader) -> ETL:
 # --- CSV exports ---
 
 
+_EXPORT_COLUMNS = ["Status", "Date", "Description", "Debit", "Credit"]
+
+
 def _build_citi_checking_csv_etl(path: Path) -> ETL:
     return ETL(
         # Citi ends every row except the header with an extra comma.
@@ -115,9 +120,13 @@ def _transform_citi_checking_csv(
     citi_export: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     # TODO: warn about unknown statuses; they are dropped for now.
-    cleared_transactions = citi_export.lazy_frame.filter(
-        pl.col("Status") == "Cleared"
-    ).drop("Status")
+    cleared_transactions = (
+        stop_if_columns_changed(
+            citi_export.lazy_frame, expected_columns=_EXPORT_COLUMNS
+        )
+        .filter(pl.col("Status") == "Cleared")
+        .drop("Status")
+    )
     lazy_frame_with_consistent_column_names = rename_columns(
         cleared_transactions, old_to_new_column_names={"Date": "Posting Date"}
     )
