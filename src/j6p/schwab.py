@@ -136,7 +136,47 @@ def build_schwab_checking_etl(folder: Path, *, loader: Loader) -> ETL:
     )
 
 
-# --- JSON and CSV exports ---
+# --- Brokerage: all files combined ---
+
+
+_BROKERAGE_SCHEMA = pl.Schema(
+    {
+        "Posting Date": pl.Datetime(time_zone="America/New_York"),
+        "As Of Date": pl.Datetime(time_zone="America/New_York"),
+        "Account": pl.String,
+        "Action": pl.String,
+        "Symbol": pl.String,
+        "Description": pl.String,
+        "Quantity": pl.Decimal(18, 4),
+        "Price (USD)": pl.Decimal(18, 4),
+        "Fees & Commissions (USD)": pl.Decimal(18, 4),
+        "Amount (USD)": pl.Decimal(18, 4),
+        "Accounting Rule Code": pl.UInt8,
+    }
+)
+
+
+def build_schwab_brokerage_etl(folder: Path, *, loader: Loader) -> ETL:
+    # TODO: warn about files other than JSON; they are not read for now.
+    json_paths = sorted(folder.glob("*.json", case_sensitive=False))
+    if not json_paths:
+        raise FileNotFoundError(f"No Schwab brokerage JSON files in {folder}")
+
+    return ETL(
+        extractors={
+            path.name: build_schwab_brokerage_json_etl(path, loader=return_only())
+            for path in json_paths
+        },
+        transformer=build_duplicate_transactions_merger(
+            schema=_BROKERAGE_SCHEMA,
+            columns_to_match=_BROKERAGE_SCHEMA.names(),
+            columns_to_sort_by=["Account", "Posting Date"],
+        ),
+        loader=loader,
+    )
+
+
+# --- Checking: JSON and CSV exports ---
 
 
 def build_schwab_banking_json_etl(path: Path, *, loader: Loader) -> ETL:
@@ -159,10 +199,6 @@ def transform_schwab_banking_json(
     return AnnotatedLazyFrame(
         lazy_frame=cleaned_transactions, annotations=schwab_export.annotations
     )
-
-
-def _extract_records_under_key(lazy_frame: pl.LazyFrame, key: str) -> pl.LazyFrame:
-    return lazy_frame.select(pl.col(key).explode()).unnest(key)
 
 
 def build_schwab_banking_csv_etl(path: Path, *, loader: Loader) -> ETL:
@@ -242,6 +278,87 @@ def _clean_posted_transactions(
     )
 
 
+# --- Brokerage: JSON exports ---
+
+
+def build_schwab_brokerage_json_etl(path: Path, *, loader: Loader) -> ETL:
+    return ETL(
+        extractors={"schwab_export": json_reader(path)},
+        transformer=transform_schwab_brokerage_json,
+        loader=loader,
+    )
+
+
+def transform_schwab_brokerage_json(
+    schwab_export: AnnotatedLazyFrame,
+) -> AnnotatedLazyFrame:
+    brokerage_transactions = _extract_records_under_key(
+        schwab_export.lazy_frame, key="BrokerageTransactions"
+    )
+    lazy_frame_with_spelled_out_column_names = rename_columns(
+        brokerage_transactions,
+        old_to_new_column_names={
+            "Fees & Comm": "Fees & Commissions",
+            "AcctgRuleCd": "Accounting Rule Code",
+        },
+    )
+    lazy_frame_with_account = _add_new_schwab_account_column_from_filename(
+        lazy_frame_with_spelled_out_column_names,
+        source_path=schwab_export.annotations["source_path"],
+    )
+    lazy_frame_with_localized_dates = localize_dates_in_timezone(
+        _split_date_into_posted_and_as_of(lazy_frame_with_account),
+        columns=["Posting Date", "As Of Date"],
+        date_format="%m/%d/%Y",
+        timezone="America/New_York",
+    )
+    lazy_frame_with_usd_str_to_decimal = convert_usd_string_to_decimal(
+        lazy_frame_with_localized_dates,
+        columns=["Price", "Fees & Commissions", "Amount"],
+        total_digits=18,
+        digits_after_decimal_point=4,
+    )
+    lazy_frame_with_numbers = lazy_frame_with_usd_str_to_decimal.with_columns(
+        pl.col("Quantity")
+        .str.replace_all(",", "", literal=True)
+        .replace("", None)
+        .cast(_BROKERAGE_SCHEMA["Quantity"]),
+        pl.col("Accounting Rule Code")
+        .replace("", None)
+        .cast(_BROKERAGE_SCHEMA["Accounting Rule Code"]),
+    )
+    lazy_frame_with_positions = number_entries_within_day(
+        reorder_columns(
+            lazy_frame_with_numbers,
+            column_names_left_to_right=_BROKERAGE_SCHEMA.names(),
+        ),
+        date_column="Posting Date",
+        newest_first=True,
+    )
+    return AnnotatedLazyFrame(
+        lazy_frame=number_repeated_rows(
+            lazy_frame_with_positions, columns_to_match=_BROKERAGE_SCHEMA.names()
+        ),
+        annotations=schwab_export.annotations,
+    )
+
+
+def _split_date_into_posted_and_as_of(lazy_frame: pl.LazyFrame) -> pl.LazyFrame:
+    date_parts = pl.col("Date").str.split_exact(" as of ", 1)
+    posting_date = date_parts.struct.field("field_0")
+    as_of_date = date_parts.struct.field("field_1").fill_null(posting_date)
+    return lazy_frame.with_columns(
+        posting_date.alias("Posting Date"), as_of_date.alias("As Of Date")
+    ).drop("Date")
+
+
+# --- Shared by checking and brokerage ---
+
+
+def _extract_records_under_key(lazy_frame: pl.LazyFrame, key: str) -> pl.LazyFrame:
+    return lazy_frame.select(pl.col(key).explode()).unnest(key)
+
+
 def _add_new_schwab_account_column_from_filename(
     lazy_frame: pl.LazyFrame, source_path: Path
 ) -> pl.LazyFrame:
@@ -250,7 +367,7 @@ def _add_new_schwab_account_column_from_filename(
     return lazy_frame_with_account
 
 
-# --- PDF statements: cleaned ---
+# --- Checking: PDF statements: cleaned ---
 
 
 def _reshape_statement_like_exports(
@@ -372,7 +489,7 @@ def _add_new_schwab_account_column_from_account_number(
     return lazy_frame_with_account
 
 
-# --- PDF statements: read from the page ---
+# --- Checking: PDF statements: read from the page ---
 
 
 _STATEMENT_COLUMN_ORDER = [
