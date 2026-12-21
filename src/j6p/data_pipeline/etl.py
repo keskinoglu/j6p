@@ -16,6 +16,8 @@ input's name, so its parameters state which inputs it takes.
 import inspect
 from collections.abc import Mapping
 
+import polars as pl
+
 from .datatypes import (
     AnnotatedDataFrame,
     AnnotatedLazyFrame,
@@ -49,10 +51,30 @@ class ETL:
     __call__ = run
 
     def collect(self) -> AnnotatedDataFrame:
-        annotated_lazy_frame = self.run()
-        data_frame = annotated_lazy_frame.lazy_frame.collect()
+        try:
+            annotated_lazy_frame = self.run()
+            data_frame = annotated_lazy_frame.lazy_frame.collect()
+        except Exception as error:
+            self._raise_error_of_failing_child()
+            error.add_note(f"Failed in: {self._transformer.__qualname__.split('.')[0]}")
+            if pl.Config.state().get("POLARS_ENGINE_AFFINITY") != "in-memory":
+                error.add_note(
+                    "Warning: names in this error may be Polars' own. To see the real "
+                    'ones, run pl.Config.set_engine_affinity("in-memory") first.'
+                )
+            raise
         annotated_data_frame = AnnotatedDataFrame(
             data_frame=data_frame,
             annotations=annotated_lazy_frame.annotations,
         )
         return annotated_data_frame
+
+    def _raise_error_of_failing_child(self) -> None:
+        step = self._transformer.__qualname__.split(".")[0]
+        for name, extractor in self._extractors.items():
+            if isinstance(extractor, ETL):
+                try:
+                    extractor.collect()
+                except Exception as error:
+                    error.add_note(f"  used as {name!r} in: {step}")
+                    raise error from None
