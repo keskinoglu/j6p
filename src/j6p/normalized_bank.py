@@ -197,8 +197,16 @@ def _compare_with_bank_balances(
             validate(
                 pl.col("Balance"),
                 is_problem=pl.col("Balance") != pl.col("_bank_balance"),
-                message="A balance in known_balances.csv differs from the bank's own",
+                message="[known_balances.csv] balance differs from the bank's own",
                 category=InvalidDataError,
+                details=[
+                    "Date",
+                    "Institution",
+                    "Account",
+                    "Currency",
+                    "Balance",
+                    pl.col("_bank_balance").alias("Bank's own balance"),
+                ],
             )
         )
         .drop("_known_balance", "_bank_balance")
@@ -272,9 +280,9 @@ def _count_balances_from_newest_to_oldest(
         validate(
             pl.col("Balance"),
             is_problem=pl.col("Balance Source") == "assumed",
-            message="No balance is known for the rows with Balance Source 'assumed', "
-            "so they are counted from 0",
+            message="no known balance; counted from 0 (Balance Source 'assumed')",
             category=MissingBalance,
+            details=["Institution", "Account", "Currency"],
         )
     )
 

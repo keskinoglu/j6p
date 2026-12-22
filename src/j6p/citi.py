@@ -99,7 +99,6 @@ def build_citi_checking_etl(folder: Path, *, loader: Loader) -> ETL:
             path.name: _build_citi_checking_csv_etl(path) for path in csv_paths
         },
         transformer=build_duplicate_transactions_merger(
-            source="Citi",
             schema=_CHECKING_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
             columns_to_sort_by=["Account", "Posting Date"],
@@ -129,8 +128,9 @@ def _transform_citi_checking_csv(
     status = validate(
         pl.col("Status"),
         is_problem=pl.col("Status").ne_missing("Cleared"),
-        message=f"Unknown Status in {citi_export.annotations['source_path'].name}",
+        message=f"[{citi_export.annotations['source_path'].name}] unknown Status",
         category=InvalidDataError,
+        details=["Status"],
     )
     cleared_transactions = (
         stop_if_columns_changed(

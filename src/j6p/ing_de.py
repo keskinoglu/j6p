@@ -100,7 +100,6 @@ def build_ing_de_checking_etl(folder: Path, *, loader: Loader) -> ETL:
             path.name: _build_ing_de_checking_csv_etl(path) for path in csv_paths
         },
         transformer=build_duplicate_transactions_merger(
-            source="ING",
             schema=_CHECKING_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
             columns_to_sort_by=["Account", "Posting Date"],
@@ -205,8 +204,9 @@ def _transform_ing_de_checking_csv(
                 is_problem=~pl.col("Transaction Type").is_in(
                     list(_GERMAN_TO_ENGLISH_TRANSACTION_TYPES)
                 ),
-                message="Unknown Transaction Type in ING",
+                message="[ING] unknown Transaction Type",
                 category=UnknownType,
+                details=["Transaction Type"],
             ).replace(_GERMAN_TO_ENGLISH_TRANSACTION_TYPES)
         )
     )

@@ -76,7 +76,9 @@ def _normalize_wise(
     # Both are used several times below; without cache() Polars rereads their files.
     statement_rows = statements.lazy_frame.cache()
     history = _add_statement_ids_and_types(transaction_history.lazy_frame).cache()
-    periods = _compare_with_end_of_history(statement_periods.lazy_frame, history)
+    periods = _compare_with_transaction_history_end(
+        statement_periods.lazy_frame, history
+    )
     normalized_transactions = pl.concat(
         [
             _normalize_statements(statement_rows, history),
@@ -96,24 +98,33 @@ def _normalize_wise(
     )
 
 
-def _compare_with_end_of_history(
+def _compare_with_transaction_history_end(
     statement_periods: pl.LazyFrame, transaction_history: pl.LazyFrame
 ) -> pl.LazyFrame:
-    end_of_history = transaction_history.select(
-        pl.col("Finished On").max().dt.date().alias("_end_of_history")
+    transaction_history_end = transaction_history.select(
+        pl.col("Finished On").max().dt.date().alias("_transaction_history_end")
     )
     return (
-        statement_periods.join(end_of_history, how="cross", maintain_order="left")
+        statement_periods.join(
+            transaction_history_end, how="cross", maintain_order="left"
+        )
         .with_columns(
             validate(
                 pl.col("To"),
-                is_problem=pl.col("To") > pl.col("_end_of_history"),
-                message="Wise: the statements are newer than the transaction history, "
-                "so direct payments may be missing",
+                is_problem=pl.col("To") > pl.col("_transaction_history_end"),
+                message="[Wise] statements newer than transaction history; "
+                "direct payments may be missing",
                 category=SourcesDisagree,
+                details=[
+                    pl.col("_transaction_history_end").alias(
+                        "Transaction history ends"
+                    ),
+                    pl.col("Currency"),
+                    pl.col("To").alias("Statement ends"),
+                ],
             )
         )
-        .drop("_end_of_history")
+        .drop("_transaction_history_end")
     )
 
 
@@ -126,8 +137,9 @@ def _add_statement_ids_and_types(transaction_history: pl.LazyFrame) -> pl.LazyFr
             is_problem=~type_in_id.is_in(
                 _KNOWN_TRANSACTION_HISTORY_TYPES, nulls_equal=True
             ),
-            message="Unknown type in the IDs of the Wise transaction history",
+            message="[Wise transaction history] unknown type in IDs",
             category=UnknownType,
+            details=[type_in_id.alias("Type")],
         ).alias("Type"),
         # The statements call CARD_TRANSACTION-123 just CARD-123.
         pl.col("ID").str.replace("_TRANSACTION-", "-").alias("Statement ID"),
@@ -167,8 +179,9 @@ def _normalize_statements(
             is_problem=~pl.col("Transaction Details Type").is_in(
                 _KNOWN_STATEMENT_TYPES
             ),
-            message="Unknown Transaction Details Type in the Wise statements",
+            message="[Wise statements] unknown Transaction Details Type",
             category=UnknownType,
+            details=["Transaction Details Type"],
         ),
         counterparty=pl.coalesce("Payer Name", "Payee Name", "Merchant"),
         description=pl.col("Description"),
@@ -437,7 +450,6 @@ def build_wise_statements_etl(folder: Path, *, loader: Loader) -> ETL:
             for path in csv_paths
         },
         transformer=build_duplicate_transactions_merger(
-            source="Wise statements",
             schema=_STATEMENTS_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_STATEMENT_ROW,
             columns_to_sort_by=["Account", "Date Time"],
@@ -616,7 +628,6 @@ def build_wise_transaction_history_etl(folder: Path, *, loader: Loader) -> ETL:
             for path in csv_paths
         },
         transformer=build_duplicate_transactions_merger(
-            source="Wise transaction history",
             schema=_TRANSACTION_HISTORY_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION_HISTORY_ROW,
             columns_to_sort_by=["Finished On"],
@@ -641,16 +652,18 @@ def _transform_wise_transaction_history_csv(
     status = validate(
         pl.col("Status"),
         is_problem=~pl.col("Status").is_in(known_statuses, nulls_equal=True),
-        message=f"Unknown Status in {file_name}",
+        message=f"[{file_name}] unknown Status",
         category=InvalidDataError,
+        details=["Status"],
     )
     direction = validate(
         pl.col("Direction"),
         is_problem=~pl.col("Direction").is_in(
             ["IN", "OUT", "NEUTRAL"], nulls_equal=True
         ),
-        message=f"Unknown Direction in {file_name}",
+        message=f"[{file_name}] unknown Direction",
         category=InvalidDataError,
+        details=["Direction"],
     )
     settled_transactions = (
         stop_if_columns_changed(

@@ -79,8 +79,9 @@ def _normalize_schwab_checking(
         bank_type=validate(
             pl.col("Type"),
             is_problem=~pl.col("Type").is_in(_KNOWN_TYPES),
-            message="Unknown Type in Schwab checking",
+            message="[Schwab checking] unknown Type",
             category=UnknownType,
+            details=["Type"],
         ),
         counterparty=description_with_statement_text,
         description=pl.col("Description"),
@@ -147,7 +148,6 @@ def build_schwab_checking_etl(folder: Path, *, loader: Loader) -> ETL:
             },
         },
         transformer=build_duplicate_transactions_merger(
-            source="Schwab checking",
             schema=_CHECKING_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
             columns_to_sort_by=["Account", "Posting Date"],
@@ -188,7 +188,6 @@ def build_schwab_brokerage_etl(folder: Path, *, loader: Loader) -> ETL:
             for path in json_paths
         },
         transformer=build_duplicate_transactions_merger(
-            source="Schwab brokerage",
             schema=_BROKERAGE_SCHEMA,
             columns_to_match=_BROKERAGE_SCHEMA.names(),
             columns_to_sort_by=["Account", "Posting Date"],
@@ -261,8 +260,9 @@ def transform_schwab_banking_csv(
     status = validate(
         pl.col("Status"),
         is_problem=pl.col("Status").ne_missing("Posted"),
-        message=f"Unknown Status in {schwab_export.annotations['source_path'].name}",
+        message=f"[{schwab_export.annotations['source_path'].name}] unknown Status",
         category=InvalidDataError,
+        details=["Status"],
     )
     posted_transactions = (
         stop_if_columns_changed(

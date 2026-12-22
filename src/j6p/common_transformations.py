@@ -100,12 +100,18 @@ def convert_string_to_unsigned_integer(
 
 def build_duplicate_transactions_merger(
     *,
-    source: str,
     schema: pl.Schema,
     columns_to_match: list[str],
     columns_to_sort_by: list[str],
 ) -> Transformer:
     columns_to_compare = [name for name in schema if name not in columns_to_match]
+    # TODO: consider a more robust approach.
+    # Light attempt to hide sensitive data in warning.
+    columns_to_show = [
+        name
+        for name in columns_to_match
+        if name != "Account" and not schema[name].is_decimal()
+    ]
 
     def transformer(**files: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
         no_transactions = pl.LazyFrame(
@@ -116,7 +122,13 @@ def build_duplicate_transactions_merger(
             }
         )
         stacked_transactions = pl.concat(
-            [no_transactions, *(file.lazy_frame for file in files.values())],
+            [
+                no_transactions,
+                *(
+                    file.lazy_frame.with_columns(_file=pl.lit(name))
+                    for name, file in files.items()
+                ),
+            ],
             how="diagonal",
         )
         # The first file's value wins when duplicates disagree.
@@ -127,17 +139,29 @@ def build_duplicate_transactions_merger(
                 (pl.col(columns_to_compare).drop_nulls().n_unique() > 1).name.suffix(
                     "_differs"
                 ),
+                pl.col(columns_to_compare)
+                .drop_nulls()
+                .unique(maintain_order=True)
+                .cast(pl.String)
+                .str.join(" | ")
+                .name.suffix("_values"),
+                pl.col("_file").unique().sort().str.join(", ").alias("_files"),
             )
             .with_columns(
                 validate(
                     pl.col(name),
                     is_problem=pl.col(f"{name}_differs"),
-                    message=f"{source}: {name} differs between files",
+                    message=f"{name} differs between files",
                     category=SourcesDisagree,
+                    details=[
+                        *columns_to_show,
+                        pl.col(f"{name}_values").alias(name),
+                        pl.col("_files").alias("Files"),
+                    ],
                 )
                 for name in columns_to_compare
             )
-            .drop(cs.ends_with("_differs"))
+            .drop(cs.ends_with("_differs", "_values"), "_file", "_files")
             .sort(*columns_to_sort_by, POSITION_IN_DAY_COLUMN)
             .drop(POSITION_IN_DAY_COLUMN, OCCURRENCE_COLUMN)
         )
