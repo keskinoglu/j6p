@@ -74,11 +74,11 @@ def _normalize_wise(
     # - rows in the transaction history that are not in the statements; only a gap in
     #   the middle of a statement is noticed, because its balances don't add up.
     # Both are used several times below; without cache() Polars rereads their files.
-    statement_rows = statements.lazy_frame.cache()
     history = _add_statement_ids_and_types(transaction_history.lazy_frame).cache()
-    periods = _compare_with_transaction_history_end(
-        statement_periods.lazy_frame, history
-    )
+    statement_rows = _compare_with_transaction_history(
+        statements.lazy_frame, history
+    ).cache()
+    periods = statement_periods.lazy_frame
     normalized_transactions = pl.concat(
         [
             _normalize_statements(statement_rows, history),
@@ -98,33 +98,50 @@ def _normalize_wise(
     )
 
 
-def _compare_with_transaction_history_end(
-    statement_periods: pl.LazyFrame, transaction_history: pl.LazyFrame
+# Statements can't be cut off, so a statement row missing from the transaction history
+# means a gap in it. A gap with only direct payments in it can't be seen: they are in
+# no statement, and the transaction history states no period. Only comparing the other
+# banks' transfers to Wise with Wise's own could reveal it.
+def _compare_with_transaction_history(
+    statements: pl.LazyFrame, transaction_history: pl.LazyFrame
 ) -> pl.LazyFrame:
-    transaction_history_end = transaction_history.select(
-        pl.col("Finished On").max().dt.date().alias("_transaction_history_end")
+    ids = transaction_history.select(
+        pl.col("Statement ID").alias("TransferWise ID"),
+        pl.lit(True).alias("_found_by_id"),
+    ).unique()
+    # Some rows have other IDs in each export, but the same second and amount; the
+    # transaction history drops the fractions of a second.
+    seconds = (
+        _split_into_one_row_per_currency(transaction_history)
+        .select(
+            "Currency",
+            pl.col("Amount").cast(pl.Decimal(18, 2)),
+            pl.col("Finished On").alias("_second"),
+            pl.lit(True).alias("_found_by_second"),
+        )
+        .unique()
     )
+    is_found = pl.any_horizontal("_found_by_id", "_found_by_second").fill_null(False)
     return (
-        statement_periods.join(
-            transaction_history_end, how="cross", maintain_order="left"
+        statements.join(ids, on="TransferWise ID", how="left", maintain_order="left")
+        .join(
+            seconds,
+            left_on=["Currency", "Amount", pl.col("Date Time").dt.truncate("1s")],
+            right_on=["Currency", "Amount", "_second"],
+            how="left",
+            maintain_order="left",
         )
         .with_columns(
             validate(
-                pl.col("To"),
-                is_problem=pl.col("To") > pl.col("_transaction_history_end"),
-                message="[Wise] statements newer than transaction history; "
+                pl.col("Date Time"),
+                is_problem=~is_found,
+                message="[Wise] statement rows not in transaction history; "
                 "direct payments may be missing",
                 category=SourcesDisagree,
-                details=[
-                    pl.col("_transaction_history_end").alias(
-                        "Transaction history ends"
-                    ),
-                    pl.col("Currency"),
-                    pl.col("To").alias("Statement ends"),
-                ],
+                details=["Currency", pl.col("Date Time").dt.date().alias("Day")],
             )
         )
-        .drop("_transaction_history_end")
+        .drop("_found_by_id", "_found_by_second")
     )
 
 
@@ -439,7 +456,7 @@ _STATEMENT_PERIODS_SCHEMA = pl.Schema(
 
 
 def build_wise_statements_etl(folder: Path, *, loader: Loader) -> ETL:
-    # TODO: warn if there are no files.
+    _stop_if_no_wise_files(folder)
     csv_paths = _find_statement_paths(folder)
     warn_about_unused_files(
         folder, used_paths=[*csv_paths, *_find_transaction_history_paths(folder)]
@@ -453,6 +470,7 @@ def build_wise_statements_etl(folder: Path, *, loader: Loader) -> ETL:
             schema=_STATEMENTS_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_STATEMENT_ROW,
             columns_to_sort_by=["Account", "Date Time"],
+            date_column="Date Time",
         ),
         loader=loader,
     )
@@ -613,15 +631,8 @@ _TRANSACTION_HISTORY_SCHEMA = pl.Schema(
 
 
 def build_wise_transaction_history_etl(folder: Path, *, loader: Loader) -> ETL:
-    # Wise file names contain dates and the first file wins when duplicates differ,
-    # so newest first keeps the latest version, e.g. REFUNDED instead of COMPLETED.
-    # TODO: find the latest version without relying on file names.
-    # TODO: warn if there are no files.
-    csv_paths = sorted(
-        _find_transaction_history_paths(folder),
-        key=lambda path: path.name,
-        reverse=True,
-    )
+    _stop_if_no_wise_files(folder)
+    csv_paths = _find_transaction_history_paths(folder)
     return ETL(
         extractors={
             str(path.relative_to(folder)): _build_wise_transaction_history_csv_etl(path)
@@ -631,6 +642,7 @@ def build_wise_transaction_history_etl(folder: Path, *, loader: Loader) -> ETL:
             schema=_TRANSACTION_HISTORY_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION_HISTORY_ROW,
             columns_to_sort_by=["Finished On"],
+            date_column="Finished On",
         ),
         loader=loader,
     )
@@ -720,3 +732,11 @@ def _transform_wise_transaction_history_csv(
 
 def _find_transaction_history_paths(folder: Path) -> list[Path]:
     return sorted(folder.rglob("*transaction-history*.csv", case_sensitive=False))
+
+
+def _stop_if_no_wise_files(folder: Path) -> None:
+    has_files = _find_statement_paths(folder) or _find_transaction_history_paths(folder)
+    if not has_files:
+        raise FileNotFoundError(
+            f"No Wise statement or transaction history CSV files in {folder}"
+        )

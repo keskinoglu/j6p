@@ -151,6 +151,7 @@ def build_schwab_checking_etl(folder: Path, *, loader: Loader) -> ETL:
             schema=_CHECKING_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
             columns_to_sort_by=["Account", "Posting Date"],
+            date_column="Posting Date",
         ),
         loader=loader,
     )
@@ -191,6 +192,7 @@ def build_schwab_brokerage_etl(folder: Path, *, loader: Loader) -> ETL:
             schema=_BROKERAGE_SCHEMA,
             columns_to_match=_BROKERAGE_SCHEMA.names(),
             columns_to_sort_by=["Account", "Posting Date"],
+            date_column="Posting Date",
         ),
         loader=loader,
     )

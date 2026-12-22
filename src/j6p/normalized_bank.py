@@ -7,7 +7,7 @@ from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor, Loader, Transformer
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
-from j6p.validation import InvalidDataError, MissingBalance, validate
+from j6p.validation import InvalidDataError, MissingData, validate
 
 # --- All steps combined ---
 
@@ -314,7 +314,7 @@ def _count_balances_from_newest_to_oldest(
             pl.col("Balance"),
             is_problem=pl.col("Balance Source") == "assumed",
             message="no known balance; counted from 0 (Balance Source 'assumed')",
-            category=MissingBalance,
+            category=MissingData,
             details=["Institution", "Account", "Currency"],
         )
     )

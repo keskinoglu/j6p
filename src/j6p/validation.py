@@ -27,8 +27,8 @@ class SourcesDisagree(Warning):
     pass
 
 
-class MissingBalance(Warning):
-    # An account has no balance from the sources or known_balances.csv.
+class MissingData(Warning):
+    # Information needed for an accurate result is missing.
     pass
 
 

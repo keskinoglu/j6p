@@ -4,7 +4,7 @@ from typing import Literal
 
 import polars as pl
 
-from j6p.validation import MissingBalance, SourcesDisagree, UnknownType, UnusedFiles
+from j6p.validation import MissingData, SourcesDisagree, UnknownType, UnusedFiles
 
 type Action = Literal["error", "warn", "ignore"]
 
@@ -18,12 +18,12 @@ class Settings:
     unused_files: Action = "warn"
     unknown_types: Action = "warn"
     sources_disagree: Action = "warn"
-    missing_balances: Action = "warn"
+    missing_data: Action = "warn"
 
     def apply(self) -> None:
         pl.Config.set_engine_affinity(self.polars_engine)
         warnings.simplefilter(_PYTHON_ACTIONS[self.unused_files], UnusedFiles)
         warnings.simplefilter(_PYTHON_ACTIONS[self.unknown_types], UnknownType)
         warnings.simplefilter(_PYTHON_ACTIONS[self.sources_disagree], SourcesDisagree)
-        warnings.simplefilter(_PYTHON_ACTIONS[self.missing_balances], MissingBalance)
+        warnings.simplefilter(_PYTHON_ACTIONS[self.missing_data], MissingData)
         warnings.formatwarning = lambda message, *_: f"Warning: {message}\n"

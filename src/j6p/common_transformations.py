@@ -103,6 +103,7 @@ def build_duplicate_transactions_merger(
     schema: pl.Schema,
     columns_to_match: list[str],
     columns_to_sort_by: list[str],
+    date_column: str,
 ) -> Transformer:
     columns_to_compare = [name for name in schema if name not in columns_to_match]
     # TODO: consider a more robust approach.
@@ -117,6 +118,8 @@ def build_duplicate_transactions_merger(
         no_transactions = pl.LazyFrame(
             schema={
                 **schema,
+                "_file": pl.String,
+                "_file_ends": schema[date_column],
                 OCCURRENCE_COLUMN: pl.Int64,
                 POSITION_IN_DAY_COLUMN: pl.UInt32,
             }
@@ -125,15 +128,20 @@ def build_duplicate_transactions_merger(
             [
                 no_transactions,
                 *(
-                    file.lazy_frame.with_columns(_file=pl.lit(name))
+                    file.lazy_frame.with_columns(
+                        _file=pl.lit(name), _file_ends=pl.col(date_column).max()
+                    )
                     for name, file in files.items()
                 ),
             ],
             how="diagonal",
         )
-        # The first file's value wins when duplicates disagree.
+        # The file with the newest transaction wins when duplicates disagree.
         merged_transactions = (
-            stacked_transactions.group_by(*columns_to_match, OCCURRENCE_COLUMN)
+            stacked_transactions.sort(
+                "_file_ends", descending=True, nulls_last=True, maintain_order=True
+            )
+            .group_by(*columns_to_match, OCCURRENCE_COLUMN)
             .agg(
                 pl.all().drop_nulls().first(),
                 (pl.col(columns_to_compare).drop_nulls().n_unique() > 1).name.suffix(
@@ -161,7 +169,7 @@ def build_duplicate_transactions_merger(
                 )
                 for name in columns_to_compare
             )
-            .drop(cs.ends_with("_differs", "_values"), "_file", "_files")
+            .drop(cs.ends_with("_differs", "_values"), "_file", "_files", "_file_ends")
             .sort(*columns_to_sort_by, POSITION_IN_DAY_COLUMN)
             .drop(POSITION_IN_DAY_COLUMN, OCCURRENCE_COLUMN)
         )

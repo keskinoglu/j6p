@@ -103,6 +103,7 @@ def build_ing_de_checking_etl(folder: Path, *, loader: Loader) -> ETL:
             schema=_CHECKING_SCHEMA,
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
             columns_to_sort_by=["Account", "Posting Date"],
+            date_column="Posting Date",
         ),
         loader=loader,
     )
