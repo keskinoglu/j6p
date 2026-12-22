@@ -32,6 +32,11 @@ class MissingData(Warning):
     pass
 
 
+class BalanceGap(Warning):
+    # Balances don't add up, so an adjustment row fills the gap.
+    pass
+
+
 # --- Values: check a value where it is used ---
 
 

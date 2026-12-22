@@ -7,19 +7,17 @@ from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor, Loader, Transformer
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
-from j6p.validation import InvalidDataError, MissingData, validate
+from j6p.validation import BalanceGap, InvalidDataError, MissingData, validate
 
 # --- All steps combined ---
 
 
-# TODO: decide if allow_adjustments belongs in Settings; it is set per bank for now.
 def build_normalized_bank_etl(
     bank_data: Mapping[str, Extractor],
     *,
     normalizer: Transformer,
     known_balances: ETL,
     internal_counterparties: Extractor,
-    allow_adjustments: bool,
     loader: Loader,
 ) -> ETL:
     normalized_transactions = ETL(
@@ -32,7 +30,7 @@ def build_normalized_bank_etl(
             "normalized_transactions": normalized_transactions,
             "known_balances": known_balances,
         },
-        transformer=build_balance_filler(allow_adjustments=allow_adjustments),
+        transformer=build_balance_filler(),
         loader=return_only(),
     )
     return ETL(
@@ -80,9 +78,6 @@ def select_normalized_columns(
 
 
 _PIPELINE_ADJUSTMENT = "pipeline_adjustment"
-_BALANCE_SOURCES = pl.Enum(
-    ["source_file", "known_balances", "assumed", _PIPELINE_ADJUSTMENT]
-)
 _BALANCE_IDENTIFIERS = ["Institution", "Account", "Currency"]
 _MONEY = pl.Decimal(18, 2)
 _KNOWN_BALANCE_DETAILS = ["Line", "Date", "Institution", "Account", "Currency"]
@@ -99,7 +94,7 @@ _COLUMNS_LEFT_TO_RIGHT = [
 ]
 
 
-def build_balance_filler(*, allow_adjustments: bool) -> Transformer:
+def build_balance_filler() -> Transformer:
     def transformer(
         normalized_transactions: AnnotatedLazyFrame, known_balances: AnnotatedLazyFrame
     ) -> AnnotatedLazyFrame:
@@ -114,14 +109,12 @@ def build_balance_filler(*, allow_adjustments: bool) -> Transformer:
         transactions_and_adjustments = pl.concat(
             [
                 rows_with_balances.filter(~pl.col("_is_known_balance")),
-                _build_adjustments(gaps, allow_adjustments=allow_adjustments),
+                _build_adjustments(gaps),
             ]
         ).sort("_row", maintain_order=True)
         newest_first = transactions_and_adjustments.reverse()
         return AnnotatedLazyFrame(
-            lazy_frame=_stop_on_unknown_balance_sources(
-                newest_first.select(_COLUMNS_LEFT_TO_RIGHT)
-            ),
+            lazy_frame=newest_first.select(_COLUMNS_LEFT_TO_RIGHT),
             annotations={
                 "children": {
                     "normalized_transactions": normalized_transactions.annotations,
@@ -320,32 +313,21 @@ def _count_balances_from_newest_to_oldest(
     )
 
 
-def _build_adjustments(gaps: pl.LazyFrame, *, allow_adjustments: bool) -> pl.LazyFrame:
-    gap_description = pl.format(
-        "balances don't add up after {} in {} {} {}",
-        pl.col("Posting Date").dt.strftime("%Y-%m-%d"),
-        "Institution",
-        pl.col("Account").fill_null("(no account)"),
-        "Currency",
-    )
+def _build_adjustments(gaps: pl.LazyFrame) -> pl.LazyFrame:
     return gaps.with_columns(
         pl.col("_missing_amount").alias("Amount"),
         (pl.col("Balance") + pl.col("_missing_amount")).cast(_MONEY).alias("Balance"),
-        (pl.lit(_PIPELINE_ADJUSTMENT) if allow_adjustments else gap_description).alias(
-            "Balance Source"
-        ),
+        validate(
+            pl.lit(_PIPELINE_ADJUSTMENT),
+            is_problem=pl.lit(True),
+            message="balances don't add up after these days",
+            category=BalanceGap,
+            details=["Posting Date", "Institution", "Account", "Currency"],
+        ).alias("Balance Source"),
         pl.lit(None, dtype=_MONEY).alias("Fee"),
         pl.lit(None, dtype=pl.String).alias("Type"),
         pl.lit(None, dtype=pl.String).alias("Counterparty"),
         pl.lit(None, dtype=pl.String).alias("Description"),
-    )
-
-
-def _stop_on_unknown_balance_sources(transactions: pl.LazyFrame) -> pl.LazyFrame:
-    # A gap that may not be adjusted has its description as balance source, so this
-    # strict cast fails and the error shows the description.
-    return transactions.with_columns(
-        pl.col("Balance Source").cast(_BALANCE_SOURCES).cast(pl.String)
     )
 
 

@@ -46,7 +46,6 @@ def build_normalized_wise_etl(
     known_balances: ETL,
     internal_counterparties: Extractor,
     loader: Loader,
-    allow_adjustments: bool = False,
 ) -> ETL:
     return build_normalized_bank_etl(
         {
@@ -57,7 +56,6 @@ def build_normalized_wise_etl(
         normalizer=_normalize_wise,
         known_balances=known_balances,
         internal_counterparties=internal_counterparties,
-        allow_adjustments=allow_adjustments,
         loader=loader,
     )
 
