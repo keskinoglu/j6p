@@ -282,8 +282,6 @@ def _count_balances_from_newest_to_oldest(
     starting_balance_of_previous_given = starting_balance.forward_fill().over(
         _BALANCE_IDENTIFIERS
     )
-    # TODO: let the balance end at 0 instead, for old Wise currencies that were emptied
-    # but have no statements to prove it.
     counted_balance = total_so_far + pl.coalesce(
         starting_balance_of_next_given, starting_balance_of_previous_given, pl.lit(0)
     )
@@ -291,14 +289,18 @@ def _count_balances_from_newest_to_oldest(
         starting_balance.backward_fill().shift(-1).over(_BALANCE_IDENTIFIERS)
         - starting_balance
     )
-    has_known_balance = pl.col("_is_known_balance").any().over(_BALANCE_IDENTIFIERS)
-    has_bank_balance = pl.col("Balance").is_not_null().any().over(_BALANCE_IDENTIFIERS)
+    # Between two given balances a counted one is checked by both; beyond them, not.
+    is_given = pl.col("Balance").is_not_null()
+    has_given_before = is_given.cum_sum().over(_BALANCE_IDENTIFIERS) > 0
+    has_given_after = is_given.cum_sum(reverse=True).over(_BALANCE_IDENTIFIERS) > 0
     return rows.with_columns(
         counted_balance.cast(_MONEY).alias("Balance"),
-        pl.when(has_known_balance)
-        .then(pl.lit("known_balances"))
-        .when(has_bank_balance)
-        .then(pl.lit("source_file"))
+        pl.when(is_given)
+        .then(pl.lit("given"))
+        .when(has_given_before & has_given_after)
+        .then(pl.lit("interpolated"))
+        .when(has_given_before | has_given_after)
+        .then(pl.lit("extrapolated"))
         .otherwise(pl.lit("assumed"))
         .alias("Balance Source"),
         missing_amount.fill_null(0).cast(_MONEY).alias("_missing_amount"),

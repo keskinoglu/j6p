@@ -32,7 +32,6 @@ from j6p.validation import (
 _TIMEZONE = "Europe/Berlin"
 _DIRECT_PAYMENT_ACCOUNT = "wise_direct_payment"
 _TOP_UP_ACCOUNT = "wise_top_up"
-_TRANSACTION_HISTORY_ACCOUNT = "transaction_history"
 _AMOUNT_WITH_FEE = pl.col("Source Amount (After Fees)") + pl.col(
     "Source Fee Amount"
 ).fill_null(0)
@@ -65,12 +64,9 @@ def _normalize_wise(
     statement_periods: AnnotatedLazyFrame,
     transaction_history: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
-    # TODO: warn about
-    # - transaction history from before the statements begin, because their opening
-    #   balance already includes it,
-    # - a move between jars with only one side, because a statement is missing,
-    # - rows in the transaction history that are not in the statements; only a gap in
-    #   the middle of a statement is noticed, because its balances don't add up.
+    # TODO: warn about rows in the transaction history that are not in the statements;
+    # only a gap in the middle of a statement is noticed, because its balances don't
+    # add up.
     # Both are used several times below; without cache() Polars rereads their files.
     history = _add_statement_ids_and_types(transaction_history.lazy_frame).cache()
     statement_rows = _compare_with_transaction_history(
@@ -79,7 +75,7 @@ def _normalize_wise(
     periods = statement_periods.lazy_frame
     normalized_transactions = pl.concat(
         [
-            _normalize_statements(statement_rows, history),
+            _normalize_statements(statement_rows, periods, history),
             _normalize_direct_payments_and_top_ups(statement_rows, periods, history),
             _normalize_dates_without_statements(statement_rows, periods, history),
         ]
@@ -162,19 +158,27 @@ def _add_statement_ids_and_types(transaction_history: pl.LazyFrame) -> pl.LazyFr
 
 
 def _normalize_statements(
-    statements: pl.LazyFrame, transaction_history: pl.LazyFrame
+    statements: pl.LazyFrame,
+    statement_periods: pl.LazyFrame,
+    transaction_history: pl.LazyFrame,
 ) -> pl.LazyFrame:
     fees_from_transaction_history = transaction_history.select(
         pl.col("Statement ID").alias("TransferWise ID"),
         pl.col("Source Fee Currency").alias("Currency"),
         pl.col("Source Fee Amount").alias("_history_fee"),
     ).unique(["TransferWise ID", "Currency"])
-    statements_with_history_fees = statements.join(
+    statements_with_history_fees = _add_currency_balances(
+        statements, statement_periods
+    ).join(
         fees_from_transaction_history,
         on=["TransferWise ID", "Currency"],
         how="left",
         maintain_order="left",
     )
+    # Each currency is one account, so money moved between its jars stays in it.
+    is_move_between_jars = (
+        pl.col("Transaction Details Type") == "CONVERSION"
+    ) & pl.col("Exchange From").is_null()
     is_withdrawal = pl.col("Amount") < 0
     fee = pl.coalesce(
         pl.col("Total fees").replace(0, None),
@@ -184,11 +188,11 @@ def _normalize_statements(
         statements_with_history_fees,
         posting_date=pl.col("Date Time"),
         institution=pl.lit("Wise"),
-        account=pl.col("Account"),
+        account=pl.col("Currency"),
         currency=pl.col("Currency"),
-        amount=pl.col("Amount"),
+        amount=pl.when(~is_move_between_jars).then(pl.col("Amount")).otherwise(0),
         fee=fee,
-        bank_balance=pl.col("Running Balance"),
+        bank_balance=pl.col("_currency_balance"),
         bank_type=validate(
             pl.col("Transaction Details Type"),
             is_problem=~pl.col("Transaction Details Type").is_in(
@@ -200,6 +204,51 @@ def _normalize_statements(
         ),
         counterparty=pl.coalesce("Payer Name", "Payee Name", "Merchant"),
         description=pl.col("Description"),
+    )
+
+
+# A currency's balance is the sum of its jars' balances: their opening balances plus
+# every change to one of them. It is only known while every jar's statements cover
+# that moment.
+def _add_currency_balances(
+    statements: pl.LazyFrame, statement_periods: pl.LazyFrame
+) -> pl.LazyFrame:
+    jar = ["Currency", "Account"]
+    is_first_row_of_jar = pl.int_range(pl.len()).over(jar) == 0
+    opening_balance = pl.col("Running Balance") - pl.col("Amount")
+    change_to_jar = pl.col("Running Balance") - pl.col("Running Balance").shift(1).over(
+        jar
+    ).fill_null(opening_balance)
+    covered_by_every_jar = (
+        statement_periods.group_by(jar)
+        .agg(pl.col("From").min(), pl.col("To").max())
+        .group_by("Currency")
+        .agg(pl.col("From").max().alias("_from"), pl.col("To").min().alias("_to"))
+    )
+    is_covered = pl.col("Date Time").dt.date().is_between("_from", "_to")
+    return (
+        statements.sort("Date Time", maintain_order=True)
+        .with_columns(
+            pl.when(is_first_row_of_jar)
+            .then(opening_balance)
+            .otherwise(0)
+            .alias("_opening"),
+            change_to_jar.alias("_change"),
+        )
+        .with_columns(
+            (
+                pl.col("_opening").sum().over("Currency")
+                + pl.col("_change").cum_sum().over("Currency")
+            ).alias("_currency_balance")
+        )
+        .join(covered_by_every_jar, on="Currency", how="left", maintain_order="left")
+        .with_columns(
+            # After the last row at that moment, so both sides of a move are counted.
+            pl.when(is_covered).then(
+                pl.col("_currency_balance").last().over("Currency", "Date Time")
+            )
+        )
+        .drop("_opening", "_change", "_from", "_to")
     )
 
 
@@ -307,7 +356,7 @@ def _normalize_dates_without_statements(
         transactions_not_in_statements,
         posting_date=pl.col("Finished On"),
         institution=pl.lit("Wise"),
-        account=pl.lit(_TRANSACTION_HISTORY_ACCOUNT),
+        account=pl.col("Currency"),
         currency=pl.col("Currency"),
         amount=pl.col("Amount"),
         fee=pl.col("Fee"),
@@ -446,10 +495,11 @@ _STATEMENTS_SCHEMA = pl.Schema(
         "Payer Name": pl.String,
         "Payee Name": pl.String,
         "Merchant": pl.String,
+        "Exchange From": pl.String,
     }
 )
 _STATEMENT_PERIODS_SCHEMA = pl.Schema(
-    {"Currency": pl.String, "From": pl.Date, "To": pl.Date}
+    {"Account": pl.String, "Currency": pl.String, "From": pl.Date, "To": pl.Date}
 )
 
 
@@ -539,7 +589,7 @@ def build_wise_statement_periods_etl(folder: Path, *, loader: Loader) -> ETL:
 
 def _build_statement_periods_reader(paths: list[Path]) -> Extractor:
     def extractor() -> AnnotatedLazyFrame:
-        periods = [_parse_statement_file_name(path)[1:] for path in paths]
+        periods = [_parse_statement_file_name(path) for path in paths]
         return AnnotatedLazyFrame(
             lazy_frame=pl.LazyFrame(
                 periods, schema=_STATEMENT_PERIODS_SCHEMA, orient="row"
