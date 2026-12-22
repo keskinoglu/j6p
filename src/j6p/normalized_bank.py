@@ -153,7 +153,8 @@ def _reshape_known_balances_as_end_of_day_rows(
     )
     return (
         _fill_in_account_if_currency_has_only_one(
-            _compare_with_bank_balances(known_balances, transactions), transactions
+            _compare_with_calculated_balances(known_balances, transactions),
+            transactions,
         )
         .join(
             accounts_without_bank_balances,
@@ -174,27 +175,31 @@ def _reshape_known_balances_as_end_of_day_rows(
     )
 
 
-def _compare_with_bank_balances(
+def _compare_with_calculated_balances(
     known_balances: pl.LazyFrame, transactions: pl.LazyFrame
 ) -> pl.LazyFrame:
     # A known balance without an account is the total of all accounts in that currency.
     is_same_account = (pl.col("Currency") == pl.col("_bank_currency")) & (
         pl.col("Account").is_null() | (pl.col("Account") == pl.col("_bank_account"))
     )
-    is_bank_balance_on_or_before = pl.col("_bank_balance").is_not_null() & (
+    is_calculated_balance_on_or_before = pl.col("_calculated_balance").is_not_null() & (
         pl.col("_bank_date") <= pl.col("Date")
     )
+    total_so_far = pl.col("Amount").cum_sum()
+    calculated_balance = (
+        total_so_far + (pl.col("Balance") - total_so_far).forward_fill()
+    ).over(_BALANCE_IDENTIFIERS)
     numbered_known_balances = known_balances.with_row_index("_known_balance")
     # Joined on the institution only, so an unknown account or currency still finds
     # its bank. A typo in Institution isn't caught: it finds no bank at all.
-    bank_balances = (
+    calculated_balances = (
         numbered_known_balances.join(
-            transactions.select(
+            transactions.sort("Posting Date", maintain_order=True).select(
                 "Institution",
                 pl.col("Currency").alias("_bank_currency"),
                 pl.col("Account").alias("_bank_account"),
                 pl.col("Posting Date").dt.date().alias("_bank_date"),
-                pl.col("Balance").alias("_bank_balance"),
+                calculated_balance.alias("_calculated_balance"),
             ),
             on="Institution",
             maintain_order="right",
@@ -204,21 +209,25 @@ def _compare_with_bank_balances(
         )
         .agg(
             is_same_account.first().alias("_is_same_account"),
-            pl.col("_bank_balance").filter(is_bank_balance_on_or_before).last(),
+            pl.col("_calculated_balance")
+            .filter(is_calculated_balance_on_or_before)
+            .last(),
         )
         .group_by("_known_balance")
         .agg(
             pl.col("_is_same_account").any(),
-            pl.col("_bank_balance").filter("_is_same_account").sum(),
-            pl.col("_bank_balance")
+            pl.col("_calculated_balance").filter("_is_same_account").sum(),
+            pl.col("_calculated_balance")
             .filter("_is_same_account")
             .is_not_null()
             .any()
-            .alias("_has_bank_balance"),
+            .alias("_has_calculated_balance"),
         )
     )
     return (
-        numbered_known_balances.join(bank_balances, on="_known_balance", how="left")
+        numbered_known_balances.join(
+            calculated_balances, on="_known_balance", how="left"
+        )
         .with_columns(
             validate(
                 pl.lit(True),
@@ -231,22 +240,26 @@ def _compare_with_bank_balances(
         .with_columns(
             validate(
                 pl.col("_is_checked"),
-                is_problem=pl.col("_has_bank_balance")
-                & (pl.col("Balance") != pl.col("_bank_balance")),
-                message="[known_balances.csv] balance differs from the bank's own",
+                is_problem=pl.col("_has_calculated_balance")
+                & (pl.col("Balance") != pl.col("_calculated_balance")),
+                message="[known_balances.csv] balance differs from the "
+                "calculated balance",
                 category=InvalidDataError,
                 details=[
                     "Date",
                     "Institution",
                     "Account",
                     "Currency",
-                    "Balance",
-                    pl.col("_bank_balance").alias("Bank's own balance"),
+                    pl.col("Balance").alias("Known Balance"),
+                    pl.col("_calculated_balance").alias("Balance"),
                 ],
             )
         )
         .drop(
-            "_known_balance", "_is_same_account", "_bank_balance", "_has_bank_balance"
+            "_known_balance",
+            "_is_same_account",
+            "_calculated_balance",
+            "_has_calculated_balance",
         )
     )
 
@@ -283,35 +296,43 @@ def _count_balances_from_newest_to_oldest(
         .with_row_index("_row")
     )
 
+    # A source document balance comes from the bank's files or known_balances.csv.
     # Adding up the amounts gives every balance except for a constant: whatever was
-    # in the account before the first transaction. Each given balance reveals it, and
-    # two given balances that reveal different constants have a gap between them.
+    # in the account before the first transaction. Each source document balance reveals
+    # it, and two that reveal different constants have a gap between them.
     total_so_far = pl.col("Amount").cum_sum().over(_BALANCE_IDENTIFIERS)
     starting_balance = pl.col("Balance") - total_so_far
-    starting_balance_of_next_given = starting_balance.backward_fill().over(
+    starting_balance_of_next_source_document = starting_balance.backward_fill().over(
         _BALANCE_IDENTIFIERS
     )
-    starting_balance_of_previous_given = starting_balance.forward_fill().over(
+    starting_balance_of_previous_source_document = starting_balance.forward_fill().over(
         _BALANCE_IDENTIFIERS
     )
     counted_balance = total_so_far + pl.coalesce(
-        starting_balance_of_next_given, starting_balance_of_previous_given, pl.lit(0)
+        starting_balance_of_next_source_document,
+        starting_balance_of_previous_source_document,
+        pl.lit(0),
     )
     missing_amount = (
         starting_balance.backward_fill().shift(-1).over(_BALANCE_IDENTIFIERS)
         - starting_balance
     )
-    # Between two given balances a counted one is checked by both; beyond them, not.
-    is_given = pl.col("Balance").is_not_null()
-    has_given_before = is_given.cum_sum().over(_BALANCE_IDENTIFIERS) > 0
-    has_given_after = is_given.cum_sum(reverse=True).over(_BALANCE_IDENTIFIERS) > 0
+    # Between two source document balances a counted one is checked by both; beyond
+    # them, not.
+    is_from_source_document = pl.col("Balance").is_not_null()
+    has_source_document_balance_before = (
+        is_from_source_document.cum_sum().over(_BALANCE_IDENTIFIERS) > 0
+    )
+    has_source_document_balance_after = (
+        is_from_source_document.cum_sum(reverse=True).over(_BALANCE_IDENTIFIERS) > 0
+    )
     return rows.with_columns(
         counted_balance.cast(_MONEY).alias("Balance"),
-        pl.when(is_given)
+        pl.when(is_from_source_document)
         .then(pl.lit("source_document"))
-        .when(has_given_before & has_given_after)
+        .when(has_source_document_balance_before & has_source_document_balance_after)
         .then(pl.lit("interpolated"))
-        .when(has_given_before | has_given_after)
+        .when(has_source_document_balance_before | has_source_document_balance_after)
         .then(pl.lit("extrapolated"))
         .otherwise(pl.lit("counted_from_0"))
         .alias("Balance Source"),

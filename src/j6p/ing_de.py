@@ -201,7 +201,7 @@ def _transform_ing_de_checking_csv(
             validate(
                 pl.col("Transaction Type"),
                 is_problem=~pl.col("Transaction Type").is_in(
-                    list(_GERMAN_TO_ENGLISH_TRANSACTION_TYPES)
+                    list(_GERMAN_TO_ENGLISH_TRANSACTION_TYPES), nulls_equal=True
                 ),
                 message="[ING] unknown Transaction Type",
                 category=UnknownType,

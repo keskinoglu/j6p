@@ -7,12 +7,14 @@ from j6p.data_pipeline.datatypes import Loader
 from j6p.data_pipeline.loaders import return_only
 from j6p.data_pipeline.transformers import stack
 from j6p.internal_transfer_matching import InternalTransferKey, match_internal_transfers
+from j6p.validation import MissingData, validate
 
 _INTERNAL_TRANSFER_KEY = InternalTransferKey(
     exact=["Counterparty Currency", "Counterparty Amount"],
     fuzzy="Posting Date",
     fuzzy_tolerance=timedelta(days=5),
 )
+_COUNTERPARTIES_SAYING_NOTHING = ["Electronic Deposit", "Electronic Withdrawal"]
 
 
 def build_ledger_etl(
@@ -68,7 +70,21 @@ def _match_internal_transfers_and_mark_the_rest_external(
         lazy_frame=match_internal_transfers(
             ledger_entries.lazy_frame, _INTERNAL_TRANSFER_KEY
         )
-        .with_columns(pl.col("Transfer").fill_null("External"))
+        .with_columns(
+            validate(
+                pl.col("Transfer").fill_null("External"),
+                is_problem=pl.col("Transfer").is_null()
+                & pl.col("Counterparty").is_in(_COUNTERPARTIES_SAYING_NOTHING),
+                message="marked External, but the counterparty is unknown "
+                "without the statement",
+                category=MissingData,
+                details=[
+                    pl.col("Posting Date").dt.date().alias("Day"),
+                    "Institution",
+                    "Counterparty",
+                ],
+            )
+        )
         .sort("Posting Date", descending=True, maintain_order=True),
         annotations=ledger_entries.annotations,
     )

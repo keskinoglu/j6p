@@ -76,9 +76,6 @@ def _normalize_wise(
     statement_periods: AnnotatedLazyFrame,
     transaction_history: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
-    # TODO: warn about rows in the transaction history that are not in the statements;
-    # only a gap in the middle of a statement is noticed, because its balances don't
-    # add up.
     # Both are used several times below; without cache() Polars rereads their files.
     history = _add_statement_ids_and_types(transaction_history.lazy_frame).cache()
     statement_rows = _compare_with_transaction_history(
@@ -228,7 +225,7 @@ def _normalize_statements(
         bank_type=validate(
             pl.col("Transaction Details Type"),
             is_problem=~pl.col("Transaction Details Type").is_in(
-                _KNOWN_STATEMENT_TYPES
+                _KNOWN_STATEMENT_TYPES, nulls_equal=True
             ),
             message="[Wise statements] unknown Transaction Details Type",
             category=UnknownType,

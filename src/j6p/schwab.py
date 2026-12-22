@@ -55,8 +55,6 @@ _KNOWN_TYPES = ["ACH", "ATM", "CREDIT", "DEBIT", "INTADJUST", "TRANSFER", "VISA"
 def _normalize_schwab_checking(
     transactions_from_all_files: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
-    # TODO: warn about deposits and withdrawals without statement text; the exports
-    # don't say who the counterparty is, so they are marked External for now.
     description_with_statement_text = pl.concat_str(
         "Description",
         "Statement Description",
@@ -76,7 +74,7 @@ def _normalize_schwab_checking(
         bank_balance=pl.col("Balance (USD)"),
         bank_type=validate(
             pl.col("Type"),
-            is_problem=~pl.col("Type").is_in(_KNOWN_TYPES),
+            is_problem=~pl.col("Type").is_in(_KNOWN_TYPES, nulls_equal=True),
             message="[Schwab checking] unknown Type",
             category=UnknownType,
             details=["Type"],
@@ -632,6 +630,11 @@ def build_schwab_banking_statement_pdf_reader(path: Path) -> Extractor:
         )
 
         activity_rows = _find_activity_rows(lines_per_page)
+        if not activity_rows:
+            raise InvalidDataError(
+                f"[{path.name}] no rows below the headers "
+                f"{', '.join(sorted(_ACTIVITY_HEADER_WORDS))}"
+            )
         activity_records = [
             _convert_activity_row_to_record(row) for row in activity_rows
         ]
@@ -673,7 +676,6 @@ def _share_baseline(word: _Word, other_word: _Word) -> bool:
     return abs(word.y1 - other_word.y1) < half_word_height
 
 
-# TODO: stop when no line has the expected headers; the statement then gives no rows.
 def _find_activity_rows(
     lines_per_page: list[list[_Line]],
 ) -> list[_ActivityRow]:
