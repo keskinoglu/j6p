@@ -1,8 +1,10 @@
 """The ETL tree: a data pipeline shaped as a tree of ETL nodes.
 
-Each `ETL` is one node in the tree and runs an ETL — extract, transform, load
-— always returning an annotated lazy frame (the load step may be a no-op; see
-`j6p.data_pipeline.loaders.return_only`).
+Each `ETL` is one node in the tree and runs an ETL — extract, transform, load.
+Calling a node returns its plan as an annotated lazy frame, so the node above
+can build on it; the load step may be a no-op (see
+`j6p.data_pipeline.loaders.return_only`). `run()` on the node the caller treats
+as the root runs the whole plan once.
 
 A node's inputs are named extractors. An extractor is either a reader (see
 `j6p.data_pipeline.extractors`) or another `ETL`, so nodes nest to any depth: the
@@ -28,7 +30,7 @@ from .datatypes import (
 
 
 class ETL:
-    """One node in the ETL tree: runs an ETL and returns an annotated lazy frame."""
+    """One node in the ETL tree: an extract, transform and load step."""
 
     def __init__(
         self,
@@ -43,16 +45,16 @@ class ETL:
         self._transformer = transformer
         self._loader = loader
 
-    def run(self) -> AnnotatedLazyFrame:
+    def __call__(self) -> AnnotatedLazyFrame:
+        """Return this node's plan, with its loader applied, for the node above."""
         extracted = {name: extractor() for name, extractor in self._extractors.items()}
         transformed = self._transformer(**extracted)
         return self._loader(transformed)
 
-    __call__ = run
-
-    def collect(self) -> AnnotatedDataFrame:
+    def run(self) -> AnnotatedDataFrame:
+        """Run the whole tree below this node once, writing every loader's file."""
         try:
-            annotated_lazy_frame = self.run()
+            annotated_lazy_frame = self()
             data_frame = annotated_lazy_frame.lazy_frame.collect()
         except Exception as error:
             self._raise_error_of_failing_child()
@@ -74,7 +76,7 @@ class ETL:
         for name, extractor in self._extractors.items():
             if isinstance(extractor, ETL):
                 try:
-                    extractor.collect()
+                    extractor.run()
                 except Exception as error:
                     error.add_note(f"  used as {name!r} in: {step}")
                     raise error from None

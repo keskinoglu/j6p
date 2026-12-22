@@ -22,7 +22,7 @@ class AnnotatedLazyFrame:
 class AnnotatedDataFrame:
     """A polars DataFrame paired with stage-contributed annotations (metadata).
 
-    This is the materialized output of the ETL pipeline: `ETL.collect()` returns
+    This is the materialized output of the ETL pipeline: `ETL.run()` returns
     one, carrying the same annotations alongside an eagerly-evaluated frame.
     """
 
