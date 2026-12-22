@@ -35,6 +35,18 @@ _TOP_UP_ACCOUNT = "wise_top_up"
 _AMOUNT_WITH_FEE = pl.col("Source Amount (After Fees)") + pl.col(
     "Source Fee Amount"
 ).fill_null(0)
+_IS_OUT = pl.col("Direction") == "OUT"
+_CHANGES_CURRENCY = (pl.col("Direction") != "NEUTRAL") & (
+    pl.col("Source Currency") != pl.col("Target Currency")
+)
+_COUNTERPARTY_CURRENCY = pl.when(_CHANGES_CURRENCY).then(
+    pl.when(_IS_OUT).then("Target Currency").otherwise("Source Currency")
+)
+_COUNTERPARTY_AMOUNT = pl.when(_CHANGES_CURRENCY).then(
+    pl.when(_IS_OUT)
+    .then(pl.col("Target Amount (After Fees)"))
+    .otherwise(_AMOUNT_WITH_FEE)
+)
 
 
 def build_normalized_wise_etl(
@@ -167,13 +179,33 @@ def _normalize_statements(
         pl.col("Source Fee Currency").alias("Currency"),
         pl.col("Source Fee Amount").alias("_history_fee"),
     ).unique(["TransferWise ID", "Currency"])
-    statements_with_history_fees = _add_currency_balances(
-        statements, statement_periods
-    ).join(
-        fees_from_transaction_history,
-        on=["TransferWise ID", "Currency"],
-        how="left",
-        maintain_order="left",
+    counterparties_from_transaction_history = (
+        transaction_history.filter(_CHANGES_CURRENCY)
+        .select(
+            pl.col("Statement ID").alias("TransferWise ID"),
+            pl.when(_IS_OUT)
+            .then("Source Currency")
+            .otherwise("Target Currency")
+            .alias("Currency"),
+            _COUNTERPARTY_CURRENCY.alias("_counterparty_currency"),
+            _COUNTERPARTY_AMOUNT.alias("_counterparty_amount"),
+        )
+        .unique(["TransferWise ID", "Currency"])
+    )
+    statements_with_history_fees = (
+        _add_currency_balances(statements, statement_periods)
+        .join(
+            fees_from_transaction_history,
+            on=["TransferWise ID", "Currency"],
+            how="left",
+            maintain_order="left",
+        )
+        .join(
+            counterparties_from_transaction_history,
+            on=["TransferWise ID", "Currency"],
+            how="left",
+            maintain_order="left",
+        )
     )
     # Each currency is one account, so money moved between its jars stays in it.
     is_move_between_jars = (
@@ -204,12 +236,12 @@ def _normalize_statements(
         ),
         counterparty=pl.coalesce("Payer Name", "Payee Name", "Merchant"),
         description=pl.col("Description"),
+        counterparty_currency=pl.col("_counterparty_currency"),
+        counterparty_amount=pl.col("_counterparty_amount"),
     )
 
 
-# A currency's balance is the sum of its jars' balances: their opening balances plus
-# every change to one of them. It is only known while every jar's statements cover
-# that moment.
+# A currency's balance is the sum of its jars' balances.
 def _add_currency_balances(
     statements: pl.LazyFrame, statement_periods: pl.LazyFrame
 ) -> pl.LazyFrame:
@@ -347,7 +379,7 @@ def _normalize_dates_without_statements(
         how="anti",
         maintain_order="left",
     )
-    other_side = (
+    counterparty = (
         pl.when(pl.col("Direction") == "IN")
         .then("Source Name")
         .otherwise("Target Name")
@@ -362,8 +394,10 @@ def _normalize_dates_without_statements(
         fee=pl.col("Fee"),
         bank_balance=pl.lit(None),
         bank_type=pl.col("Type"),
-        counterparty=other_side,
+        counterparty=counterparty,
         description=pl.col("Reference"),
+        counterparty_currency=_COUNTERPARTY_CURRENCY,
+        counterparty_amount=_COUNTERPARTY_AMOUNT,
     )
 
 

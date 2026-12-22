@@ -56,7 +56,7 @@ def _normalize_schwab_checking(
     transactions_from_all_files: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     # TODO: warn about deposits and withdrawals without statement text; the exports
-    # don't say who the other side is, so they are marked External for now.
+    # don't say who the counterparty is, so they are marked External for now.
     description_with_statement_text = pl.concat_str(
         "Description",
         "Statement Description",

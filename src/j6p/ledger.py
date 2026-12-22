@@ -1,9 +1,18 @@
+from datetime import timedelta
+
 import polars as pl
 
 from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Loader
 from j6p.data_pipeline.loaders import return_only
 from j6p.data_pipeline.transformers import stack
+from j6p.internal_transfer_matching import InternalTransferKey, match_internal_transfers
+
+_INTERNAL_TRANSFER_KEY = InternalTransferKey(
+    exact=["Counterparty Currency", "Counterparty Amount"],
+    fuzzy="Posting Date",
+    fuzzy_tolerance=timedelta(days=5),
+)
 
 
 def build_ledger_etl(
@@ -28,7 +37,7 @@ def build_ledger_etl(
         extractors={
             "ledger_entries": ledger_entries,
         },
-        transformer=_mark_remaining_transfers_as_external,
+        transformer=_match_internal_transfers_and_mark_the_rest_external,
         loader=loader,
     )
 
@@ -52,12 +61,14 @@ def _convert_posting_dates_to_utc(
     )
 
 
-def _mark_remaining_transfers_as_external(
+def _match_internal_transfers_and_mark_the_rest_external(
     ledger_entries: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     return AnnotatedLazyFrame(
-        lazy_frame=ledger_entries.lazy_frame.with_columns(
-            pl.col("Transfer").fill_null("External")
-        ).sort("Posting Date", descending=True, maintain_order=True),
+        lazy_frame=match_internal_transfers(
+            ledger_entries.lazy_frame, _INTERNAL_TRANSFER_KEY
+        )
+        .with_columns(pl.col("Transfer").fill_null("External"))
+        .sort("Posting Date", descending=True, maintain_order=True),
         annotations=ledger_entries.annotations,
     )

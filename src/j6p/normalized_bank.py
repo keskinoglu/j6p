@@ -59,7 +59,13 @@ def select_normalized_columns(
     bank_type: pl.Expr,
     counterparty: pl.Expr,
     description: pl.Expr,
+    counterparty_currency: pl.Expr = pl.lit(None),
+    counterparty_amount: pl.Expr = pl.lit(None),
 ) -> pl.LazyFrame:
+    fee_charged = fee.fill_null(0)
+    amount_without_fee = (
+        pl.when(amount > 0).then(amount + fee_charged).otherwise(-amount - fee_charged)
+    )
     return transactions.select(
         posting_date.alias("Posting Date"),
         institution.alias("Institution"),
@@ -71,6 +77,10 @@ def select_normalized_columns(
         bank_type.cast(pl.String).alias("Type"),
         counterparty.alias("Counterparty"),
         description.alias("Description"),
+        pl.coalesce(counterparty_currency, currency).alias("Counterparty Currency"),
+        pl.coalesce(counterparty_amount, amount_without_fee)
+        .cast(pl.Decimal(18, 2))
+        .alias("Counterparty Amount"),
     )
 
 
@@ -91,6 +101,8 @@ _COLUMNS_LEFT_TO_RIGHT = [
     "Type",
     "Counterparty",
     "Description",
+    "Counterparty Currency",
+    "Counterparty Amount",
 ]
 
 
@@ -296,19 +308,19 @@ def _count_balances_from_newest_to_oldest(
     return rows.with_columns(
         counted_balance.cast(_MONEY).alias("Balance"),
         pl.when(is_given)
-        .then(pl.lit("given"))
+        .then(pl.lit("source_document"))
         .when(has_given_before & has_given_after)
         .then(pl.lit("interpolated"))
         .when(has_given_before | has_given_after)
         .then(pl.lit("extrapolated"))
-        .otherwise(pl.lit("assumed"))
+        .otherwise(pl.lit("counted_from_0"))
         .alias("Balance Source"),
         missing_amount.fill_null(0).cast(_MONEY).alias("_missing_amount"),
     ).with_columns(
         validate(
             pl.col("Balance"),
-            is_problem=pl.col("Balance Source") == "assumed",
-            message="no known balance; counted from 0 (Balance Source 'assumed')",
+            is_problem=pl.col("Balance Source") == "counted_from_0",
+            message="no known balance; counted from 0",
             category=MissingData,
             details=["Institution", "Account", "Currency"],
         )
@@ -330,6 +342,8 @@ def _build_adjustments(gaps: pl.LazyFrame) -> pl.LazyFrame:
         pl.lit(None, dtype=pl.String).alias("Type"),
         pl.lit(None, dtype=pl.String).alias("Counterparty"),
         pl.lit(None, dtype=pl.String).alias("Description"),
+        pl.lit(None, dtype=pl.String).alias("Counterparty Currency"),
+        pl.lit(None, dtype=_MONEY).alias("Counterparty Amount"),
     )
 
 

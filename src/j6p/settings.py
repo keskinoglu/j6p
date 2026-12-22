@@ -6,6 +6,7 @@ import polars as pl
 
 from j6p.validation import (
     BalanceGap,
+    LikelyInternalTransfer,
     MissingData,
     SourcesDisagree,
     UnknownType,
@@ -20,12 +21,13 @@ _PYTHON_ACTIONS = {"error": "error", "warn": "default", "ignore": "ignore"}
 
 @dataclass(frozen=True, kw_only=True)
 class Settings:
-    polars_engine: str = "in-memory"  # default for small datasets
+    polars_engine: str = "in-memory"  # for small datasets
     unused_files: Action = "warn"
     unknown_types: Action = "warn"
     sources_disagree: Action = "warn"
     missing_data: Action = "warn"
     balance_gaps: Action = "warn"
+    likely_internal_transfers: Action = "warn"
 
     def apply(self) -> None:
         pl.Config.set_engine_affinity(self.polars_engine)
@@ -34,4 +36,7 @@ class Settings:
         warnings.simplefilter(_PYTHON_ACTIONS[self.sources_disagree], SourcesDisagree)
         warnings.simplefilter(_PYTHON_ACTIONS[self.missing_data], MissingData)
         warnings.simplefilter(_PYTHON_ACTIONS[self.balance_gaps], BalanceGap)
+        warnings.simplefilter(
+            _PYTHON_ACTIONS[self.likely_internal_transfers], LikelyInternalTransfer
+        )
         warnings.formatwarning = lambda message, *_: f"Warning: {message}\n"

@@ -37,6 +37,11 @@ class BalanceGap(Warning):
     pass
 
 
+class LikelyInternalTransfer(Warning):
+    # Two rows that look like one move between own accounts, neither marked Internal.
+    pass
+
+
 # --- Values: check a value where it is used ---
 
 
