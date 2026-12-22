@@ -85,6 +85,7 @@ _BALANCE_SOURCES = pl.Enum(
 )
 _BALANCE_IDENTIFIERS = ["Institution", "Account", "Currency"]
 _MONEY = pl.Decimal(18, 2)
+_KNOWN_BALANCE_DETAILS = ["Line", "Date", "Institution", "Account", "Currency"]
 _COLUMNS_LEFT_TO_RIGHT = [
     "Posting Date",
     *_BALANCE_IDENTIFIERS,
@@ -152,8 +153,12 @@ def _reshape_known_balances_as_end_of_day_rows(
         .join(
             accounts_without_bank_balances,
             on=_BALANCE_IDENTIFIERS,
-            how="semi",
+            how="left",
             nulls_equal=True,
+        )
+        # With the checks in the filter, Polars runs them even when no row is kept.
+        .filter(
+            pl.col("_is_checked") & pl.col("_has_no_bank_balances").fill_null(False)
         )
         .select(
             end_of_day.alias("Posting Date"),
@@ -168,35 +173,61 @@ def _compare_with_bank_balances(
     known_balances: pl.LazyFrame, transactions: pl.LazyFrame
 ) -> pl.LazyFrame:
     # A known balance without an account is the total of all accounts in that currency.
-    is_same_account = pl.col("Account").is_null() | (
-        pl.col("Account") == pl.col("_bank_account")
+    is_same_account = (pl.col("Currency") == pl.col("_bank_currency")) & (
+        pl.col("Account").is_null() | (pl.col("Account") == pl.col("_bank_account"))
     )
-    is_on_or_before = pl.col("_bank_date") <= pl.col("Date")
+    is_bank_balance_on_or_before = pl.col("_bank_balance").is_not_null() & (
+        pl.col("_bank_date") <= pl.col("Date")
+    )
     numbered_known_balances = known_balances.with_row_index("_known_balance")
+    # Joined on the institution only, so an unknown account or currency still finds
+    # its bank. A typo in Institution isn't caught: it finds no bank at all.
     bank_balances = (
         numbered_known_balances.join(
-            transactions.filter(pl.col("Balance").is_not_null()).select(
+            transactions.select(
                 "Institution",
-                "Currency",
+                pl.col("Currency").alias("_bank_currency"),
                 pl.col("Account").alias("_bank_account"),
                 pl.col("Posting Date").dt.date().alias("_bank_date"),
                 pl.col("Balance").alias("_bank_balance"),
             ),
-            on=["Institution", "Currency"],
+            on="Institution",
             maintain_order="right",
         )
-        .filter(is_same_account & is_on_or_before)
-        .group_by("_known_balance", "_bank_account", maintain_order=True)
-        .agg(pl.col("_bank_balance").last())
+        .group_by(
+            "_known_balance", "_bank_currency", "_bank_account", maintain_order=True
+        )
+        .agg(
+            is_same_account.first().alias("_is_same_account"),
+            pl.col("_bank_balance").filter(is_bank_balance_on_or_before).last(),
+        )
         .group_by("_known_balance")
-        .agg(pl.col("_bank_balance").sum())
+        .agg(
+            pl.col("_is_same_account").any(),
+            pl.col("_bank_balance").filter("_is_same_account").sum(),
+            pl.col("_bank_balance")
+            .filter("_is_same_account")
+            .is_not_null()
+            .any()
+            .alias("_has_bank_balance"),
+        )
     )
     return (
         numbered_known_balances.join(bank_balances, on="_known_balance", how="left")
         .with_columns(
             validate(
-                pl.col("Balance"),
-                is_problem=pl.col("Balance") != pl.col("_bank_balance"),
+                pl.lit(True),
+                is_problem=~pl.col("_is_same_account"),
+                message="[known_balances.csv] unknown account or currency",
+                category=InvalidDataError,
+                details=_KNOWN_BALANCE_DETAILS,
+            ).alias("_is_checked")
+        )
+        .with_columns(
+            validate(
+                pl.col("_is_checked"),
+                is_problem=pl.col("_has_bank_balance")
+                & (pl.col("Balance") != pl.col("_bank_balance")),
                 message="[known_balances.csv] balance differs from the bank's own",
                 category=InvalidDataError,
                 details=[
@@ -209,7 +240,9 @@ def _compare_with_bank_balances(
                 ],
             )
         )
-        .drop("_known_balance", "_bank_balance")
+        .drop(
+            "_known_balance", "_is_same_account", "_bank_balance", "_has_bank_balance"
+        )
     )
 
 
@@ -325,11 +358,24 @@ def build_known_balances_etl(path: Path) -> ETL:
 
 
 def _parse_known_balances(known_balances: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
-    # TODO: raise on rows with a missing value or an unknown institution or account;
-    # they match no transactions and are ignored for now.
     is_comment = pl.col("Date").str.starts_with("#").fill_null(False)
-    parsed_known_balances = known_balances.lazy_frame.filter(~is_comment).with_columns(
-        pl.col("Date").str.to_date("%Y-%m-%d"), pl.col("Balance").cast(_MONEY)
+    is_blank = pl.all_horizontal(pl.all().exclude("Line").is_null())
+    is_missing_a_value = pl.any_horizontal(
+        pl.col("Date", "Institution", "Currency", "Balance").is_null()
+    )
+    parsed_known_balances = (
+        known_balances.lazy_frame.with_row_index("Line", offset=2)
+        .filter(~is_comment & ~is_blank)
+        .with_columns(
+            validate(
+                pl.col("Date"),
+                is_problem=is_missing_a_value,
+                message="[known_balances.csv] missing value",
+                category=InvalidDataError,
+                details=_KNOWN_BALANCE_DETAILS,
+            ).str.to_date("%Y-%m-%d"),
+            pl.col("Balance").cast(_MONEY),
+        )
     )
     return AnnotatedLazyFrame(
         lazy_frame=parsed_known_balances, annotations=known_balances.annotations
