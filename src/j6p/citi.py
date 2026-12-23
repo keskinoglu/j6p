@@ -15,7 +15,12 @@ from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
-from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
+from j6p.normalized_bank import (
+    TransactionType,
+    build_normalized_bank_etl,
+    select_normalized_columns,
+    translate_bank_type,
+)
 from j6p.pdf_statements import TableLayout, build_pdf_statement_reader
 from j6p.validation import (
     InvalidDataError,
@@ -43,10 +48,26 @@ def build_normalized_citi_checking_etl(
     )
 
 
+_TYPES = {
+    "ACH Electronic Credit": TransactionType.BANK_TRANSFER,
+    "ACH Electronic Debit": TransactionType.DIRECT_DEBIT,
+    "Bill Payment": TransactionType.BANK_TRANSFER,
+    "Citibank Global Transfer": TransactionType.BANK_TRANSFER,
+    "Deposit": TransactionType.DEPOSIT,
+    "Instant Payment Credit": TransactionType.BANK_TRANSFER,
+    "Instant Payment Debit": TransactionType.BANK_TRANSFER,
+}
+
+
 def _normalize_citi_checking(
     transactions_from_all_files: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     description = pl.coalesce("Description", "Statement Description")
+    # "PHONE COMPANY : ACH Electronic Debit" or "ACH Electronic Debit PHONE COMPANY"
+    text_with_type = pl.coalesce(description.str.extract(r" : (.*)$"), description)
+    bank_type = pl.coalesce(
+        text_with_type.str.extract(rf"^({'|'.join(_TYPES)})\b"), text_with_type
+    )
     normalized_transactions = select_normalized_columns(
         transactions_from_all_files.lazy_frame,
         posting_date=pl.col("Posting Date"),
@@ -57,8 +78,8 @@ def _normalize_citi_checking(
         amount=pl.col("Credit (USD)").fill_null(0) + pl.col("Debit (USD)").fill_null(0),
         fee=pl.lit(None),
         bank_balance=pl.col("Balance (USD)"),
-        transaction_type=pl.lit(None),
-        bank_type=pl.lit(None),
+        transaction_type=translate_bank_type(bank_type, _TYPES, source="Citi"),
+        bank_type=bank_type,
         counterparty=description,
         description=description,
     )

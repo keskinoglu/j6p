@@ -58,6 +58,7 @@ class TransactionType(StrEnum):
     DIRECT_DEBIT = "Direct debit"  # the receiver takes it, with permission
     CARD_PAYMENT = "Card payment"  # also refunds and disputes
     CASH_WITHDRAWAL = "Cash withdrawal"
+    DEPOSIT = "Deposit"  # cash or a check handed in
     INTEREST = "Interest"
     CURRENCY_CONVERSION = "Currency conversion"
     FEE = "Fee"
@@ -392,7 +393,8 @@ def _build_adjustments(gaps: pl.LazyFrame) -> pl.LazyFrame:
         validate(
             pl.lit(_PIPELINE_ADJUSTMENT),
             is_problem=pl.lit(True),
-            message="balances don't add up after these days",
+            message="balance inconsistencies found; "
+            f"{_PIPELINE_ADJUSTMENT} needed after these days",
             category=BalanceGap,
             details=["Posting Date", "Institution", "Account", "Currency"],
         ).alias("Balance Source"),
