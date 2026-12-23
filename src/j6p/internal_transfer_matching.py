@@ -8,7 +8,7 @@ from j6p.validation import InvalidDataError, LikelyInternalTransfer, validate
 
 @dataclass(frozen=True)
 class InternalTransferKey:
-    exact: list[str]
+    exact: dict[str, pl.Expr]
     fuzzy: str
     fuzzy_tolerance: timedelta
 
@@ -53,7 +53,8 @@ def _find_candidates(
         numbered_rows.filter(
             pl.col("Amount") != 0, pl.col("Transfer").fill_null("") != "Adjustment"
         )
-        .group_by(key.exact)
+        .with_columns(**key.exact)
+        .group_by(list(key.exact))
         .agg(pl.struct(columns).alias("_rows"))
     )
     return (

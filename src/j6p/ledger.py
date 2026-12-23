@@ -9,8 +9,17 @@ from j6p.data_pipeline.transformers import stack
 from j6p.internal_transfer_matching import InternalTransferKey, match_internal_transfers
 from j6p.validation import MissingData, validate
 
+_IS_OUT = pl.col("Amount") < 0
 _INTERNAL_TRANSFER_KEY = InternalTransferKey(
-    exact=["Counterparty Currency", "Counterparty Amount"],
+    # What the sender says will arrive is compared with what arrived.
+    exact={
+        "Arriving Currency": pl.when(_IS_OUT)
+        .then("Counterparty Currency")
+        .otherwise("Currency"),
+        "Arriving Amount": pl.when(_IS_OUT)
+        .then("Counterparty Amount")
+        .otherwise(pl.col("Amount") + pl.col("Fee").fill_null(0)),
+    },
     fuzzy="Posting Date",
     fuzzy_tolerance=timedelta(days=5),
 )
