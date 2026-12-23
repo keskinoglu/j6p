@@ -42,6 +42,11 @@ class LikelyInternalTransfer(Warning):
     pass
 
 
+class ReturnedPayment(Warning):
+    # A returned payment, matched automatically with the payment it returns.
+    pass
+
+
 # --- Values: check a value where it is used ---
 
 

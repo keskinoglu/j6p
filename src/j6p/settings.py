@@ -8,6 +8,7 @@ from j6p.validation import (
     BalanceGap,
     LikelyInternalTransfer,
     MissingData,
+    ReturnedPayment,
     SourcesDisagree,
     UnknownType,
     UnusedFiles,
@@ -28,6 +29,7 @@ class Settings:
     missing_data: Action = "warn"
     balance_gaps: Action = "warn"
     likely_internal_transfers: Action = "warn"
+    returned_payments: Action = "warn"
 
     def apply(self) -> None:
         pl.Config.set_engine_affinity(self.polars_engine)
@@ -39,4 +41,5 @@ class Settings:
         warnings.simplefilter(
             _PYTHON_ACTIONS[self.likely_internal_transfers], LikelyInternalTransfer
         )
+        warnings.simplefilter(_PYTHON_ACTIONS[self.returned_payments], ReturnedPayment)
         warnings.formatwarning = lambda message, *_: f"Warning: {message}\n"

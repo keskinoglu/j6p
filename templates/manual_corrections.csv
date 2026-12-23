@@ -1,0 +1,13 @@
+Date,Institution,Account,Amount,Match,Transfer
+# Each line points at one existing transaction: copy its date, institution, account and amount from the ledger.
+# Dates must look like 2025-12-31, and amounts like -900.00. Lines starting with # are comments.
+# Fill in either Match or Transfer:
+# Match: the same number on two lines, for two transactions that are the same money.
+#   In different accounts, both become Internal. In the same account, one returns the
+#   other and gets its mark.
+# Transfer: Internal or External, for one transaction that has nothing to match.
+# These lines win over everything else. One that fits no transaction stops the pipeline.
+# 2025-01-20,Schwab,Schwab_Checking_XXX123,-900.00,1,
+# 2025-01-17,Schwab,Schwab_Checking_XXX123,900.00,1,
+# 2025-03-04,Schwab,Schwab_Checking_XXX123,-50.00,,External
+### Fill Below ###
