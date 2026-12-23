@@ -56,18 +56,18 @@ def build_ledger_etl(
 def _build_ledger_entries_etl(normalized_transactions: ETL) -> ETL:
     return ETL(
         extractors={"transactions_of_one_bank": normalized_transactions},
-        transformer=_convert_posting_dates_to_utc,
+        transformer=_convert_to_ledger_entries,
         loader=return_only(),
     )
 
 
-def _convert_posting_dates_to_utc(
+def _convert_to_ledger_entries(
     transactions_of_one_bank: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     return AnnotatedLazyFrame(
         lazy_frame=transactions_of_one_bank.lazy_frame.with_columns(
             pl.col("Posting Date").dt.convert_time_zone("UTC")
-        ),
+        ).drop("Bank Type"),
         annotations=transactions_of_one_bank.annotations,
     )
 

@@ -16,11 +16,15 @@ from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
 from j6p.data_pipeline.transformers import stack
-from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
+from j6p.normalized_bank import (
+    TransactionType,
+    build_normalized_bank_etl,
+    select_normalized_columns,
+    translate_bank_type,
+)
 from j6p.validation import (
     InvalidDataError,
     SourcesDisagree,
-    UnknownType,
     stop_if_columns_changed,
     validate,
     warn_about_unused_files,
@@ -32,6 +36,24 @@ from j6p.validation import (
 _TIMEZONE = "Europe/Berlin"
 _DIRECT_PAYMENT_ACCOUNT = "wise_direct_payment"
 _TOP_UP_ACCOUNT = "wise_top_up"
+_TYPES = {
+    # Statements; for UNKNOWN, the type in the ID.
+    "BALANCE_CASHBACK": TransactionType.INTEREST,
+    "CARD": TransactionType.CARD_PAYMENT,
+    "CARD_DISPUTE": TransactionType.CARD_PAYMENT,
+    "CARD_ORDER_CHECKOUT": TransactionType.FEE,
+    "CONVERSION": TransactionType.CURRENCY_CONVERSION,
+    "DEPOSIT": TransactionType.BANK_TRANSFER,
+    "DIRECT_DEBIT": TransactionType.DIRECT_DEBIT,
+    "MONEY_ADDED": TransactionType.BANK_TRANSFER,
+    "TRANSFER": TransactionType.BANK_TRANSFER,
+    # Transaction history, where not the same as in statements.
+    "BALANCE_TRANSACTION": TransactionType.CURRENCY_CONVERSION,
+    "CARD_ORDER": TransactionType.FEE,
+    "CARD_TRANSACTION": TransactionType.CARD_PAYMENT,
+    "DIRECT_DEBIT_TRANSACTION": TransactionType.DIRECT_DEBIT,
+    "OPERATIONAL_TRANSACTION": TransactionType.CARD_PAYMENT,
+}
 _AMOUNT_WITH_FEE = pl.col("Source Amount (After Fees)") + pl.col(
     "Source Fee Amount"
 ).fill_null(0)
@@ -150,17 +172,18 @@ def _compare_with_transaction_history(
 
 def _add_statement_ids_and_types(transaction_history: pl.LazyFrame) -> pl.LazyFrame:
     type_in_id = pl.col("ID").str.extract(r"^([A-Z_]+)")
+    is_cash_withdrawal = (type_in_id == "CARD_TRANSACTION") & (
+        pl.col("Category") == "Cash"
+    )
     return transaction_history.with_columns(
         pl.col("Finished On").dt.convert_time_zone(_TIMEZONE),
-        validate(
-            type_in_id,
-            is_problem=~type_in_id.is_in(
-                _KNOWN_TRANSACTION_HISTORY_TYPES, nulls_equal=True
-            ),
-            message="[Wise transaction history] unknown type in IDs",
-            category=UnknownType,
-            details=[type_in_id.alias("Type")],
-        ).alias("Type"),
+        pl.when(is_cash_withdrawal)
+        .then(pl.lit(TransactionType.CASH_WITHDRAWAL))
+        .otherwise(
+            translate_bank_type(type_in_id, _TYPES, source="Wise transaction history")
+        )
+        .alias("Type"),
+        type_in_id.alias("Bank Type"),
         # The statements call CARD_TRANSACTION-123 just CARD-123.
         pl.col("ID").str.replace("_TRANSACTION-", "-").alias("Statement ID"),
     )
@@ -189,7 +212,15 @@ def _normalize_statements(
         )
         .unique(["TransferWise ID", "Currency"])
     )
-    statements_with_history_fees = (
+    cash_withdrawals = (
+        transaction_history.filter(pl.col("Type") == TransactionType.CASH_WITHDRAWAL)
+        .select(
+            pl.col("Statement ID").alias("TransferWise ID"),
+            pl.lit(True).alias("_is_cash_withdrawal"),
+        )
+        .unique()
+    )
+    statements_with_transaction_history = (
         _add_currency_balances(statements, statement_periods)
         .join(
             fees_from_transaction_history,
@@ -203,18 +234,25 @@ def _normalize_statements(
             how="left",
             maintain_order="left",
         )
+        .join(cash_withdrawals, on="TransferWise ID", how="left", maintain_order="left")
     )
     # Each currency is one account, so money moved between its jars stays in it.
     is_move_between_jars = (
         pl.col("Transaction Details Type") == "CONVERSION"
     ) & pl.col("Exchange From").is_null()
+    bank_type = pl.col("Transaction Details Type")
+    type_or_type_in_id = (
+        pl.when(bank_type == "UNKNOWN")
+        .then(pl.col("TransferWise ID").str.extract(r"^([A-Z_]+)"))
+        .otherwise(bank_type)
+    )
     is_withdrawal = pl.col("Amount") < 0
     fee = pl.coalesce(
         pl.col("Total fees").replace(0, None),
         pl.when(is_withdrawal).then(pl.col("_history_fee").replace(0, None)),
     )
     return select_normalized_columns(
-        statements_with_history_fees,
+        statements_with_transaction_history,
         posting_date=pl.col("Date Time"),
         institution=pl.lit("Wise"),
         account=pl.col("Currency"),
@@ -222,15 +260,12 @@ def _normalize_statements(
         amount=pl.when(~is_move_between_jars).then(pl.col("Amount")).otherwise(0),
         fee=fee,
         bank_balance=pl.col("_currency_balance"),
-        bank_type=validate(
-            pl.col("Transaction Details Type"),
-            is_problem=~pl.col("Transaction Details Type").is_in(
-                _KNOWN_STATEMENT_TYPES, nulls_equal=True
-            ),
-            message="[Wise statements] unknown Transaction Details Type",
-            category=UnknownType,
-            details=["Transaction Details Type"],
+        transaction_type=pl.when("_is_cash_withdrawal")
+        .then(pl.lit(TransactionType.CASH_WITHDRAWAL))
+        .otherwise(
+            translate_bank_type(type_or_type_in_id, _TYPES, source="Wise statements")
         ),
+        bank_type=bank_type,
         counterparty=pl.coalesce("Payer Name", "Payee Name", "Merchant"),
         description=pl.col("Description"),
         counterparty_currency=pl.col("_counterparty_currency"),
@@ -290,7 +325,7 @@ def _normalize_direct_payments_and_top_ups(
         transaction_history.filter(
             pl.col("Status") == "COMPLETED",
             pl.col("Direction") == "OUT",
-            pl.col("Type") == "TRANSFER",
+            pl.col("Type") == TransactionType.BANK_TRANSFER,
         )
         .with_columns(
             pl.col("Source Currency").alias("Currency"),
@@ -308,7 +343,8 @@ def _normalize_direct_payments_and_top_ups(
         .with_columns(
             pl.col("Source Currency").alias("Currency"),
             pl.lit(_TOP_UP_ACCOUNT).alias("Account"),
-            pl.lit("MONEY_ADDED").alias("Type"),
+            pl.lit(TransactionType.BANK_TRANSFER).alias("Type"),
+            pl.lit("MONEY_ADDED").alias("Bank Type"),
         )
         .join(
             statements.filter(pl.col("Transaction Details Type") == "MONEY_ADDED"),
@@ -343,7 +379,8 @@ def _normalize_direct_payments_and_top_ups(
         amount=pl.col("Amount"),
         fee=pl.col("Fee"),
         bank_balance=pl.col("Balance"),
-        bank_type=pl.col("Type"),
+        transaction_type=pl.col("Type"),
+        bank_type=pl.col("Bank Type"),
         counterparty=pl.col("Counterparty"),
         description=pl.col("Reference"),
     )
@@ -390,7 +427,8 @@ def _normalize_dates_without_statements(
         amount=pl.col("Amount"),
         fee=pl.col("Fee"),
         bank_balance=pl.lit(None),
-        bank_type=pl.col("Type"),
+        transaction_type=pl.col("Type"),
+        bank_type=pl.col("Bank Type"),
         counterparty=counterparty,
         description=pl.col("Reference"),
         counterparty_currency=_COUNTERPARTY_CURRENCY,
@@ -469,16 +507,6 @@ def _mark_dates_with_statements(
 # --- Statements: every change to a balance ---
 
 
-_KNOWN_STATEMENT_TYPES = [
-    "CARD",
-    "CARD_ORDER_CHECKOUT",
-    "CONVERSION",
-    "DEPOSIT",
-    "DIRECT_DEBIT",
-    "MONEY_ADDED",
-    "TRANSFER",
-    "UNKNOWN",
-]
 _STATEMENT_EXPORT_COLUMNS = [
     "TransferWise ID",
     "Date",
@@ -650,16 +678,6 @@ def _find_statement_paths(folder: Path) -> list[Path]:
 # --- Transaction history: every payment and its fee, but no balances ---
 
 
-_KNOWN_TRANSACTION_HISTORY_TYPES = [
-    "BALANCE_CASHBACK",
-    "BALANCE_TRANSACTION",
-    "CARD_ORDER",
-    "CARD_TRANSACTION",
-    "DIRECT_DEBIT_TRANSACTION",
-    "OPERATIONAL_TRANSACTION",
-    "SEND_ORDER",
-    "TRANSFER",
-]
 _TRANSACTION_HISTORY_EXPORT_COLUMNS = [
     "ID",
     "Status",

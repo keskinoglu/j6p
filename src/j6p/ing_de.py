@@ -13,11 +13,14 @@ from j6p.common_transformations import (
 from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.loaders import return_only
-from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
+from j6p.normalized_bank import (
+    TransactionType,
+    build_normalized_bank_etl,
+    select_normalized_columns,
+    translate_bank_type,
+)
 from j6p.validation import (
-    UnknownType,
     stop_if_columns_changed,
-    validate,
     warn_about_unused_files,
 )
 
@@ -40,9 +43,33 @@ def build_normalized_ing_de_checking_etl(
     )
 
 
+_TYPES = {
+    "Bezüge": TransactionType.BANK_TRANSFER,
+    "Dauerauftrag / Terminueberweisung": TransactionType.BANK_TRANSFER,
+    "Echtzeitüberweisung": TransactionType.BANK_TRANSFER,
+    "Entgelt": TransactionType.FEE,
+    "Gehalt/Rente": TransactionType.BANK_TRANSFER,
+    "Gutschrift": TransactionType.BANK_TRANSFER,
+    "Gutschrift Echtzeitüberweisung": TransactionType.BANK_TRANSFER,
+    "Lastschrift": TransactionType.DIRECT_DEBIT,
+    "Überweisung": TransactionType.BANK_TRANSFER,
+}
+
+
 def _normalize_ing_de_checking(
     transactions_from_all_files: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
+    # ING calls these direct debits, or credits when refunded; only the payee differs.
+    payee = pl.col("Payer/Payee")
+    transaction_type = (
+        pl.when(payee.str.starts_with("Bargeldauszahlung"))
+        .then(pl.lit(TransactionType.CASH_WITHDRAWAL))
+        .when(payee.str.starts_with("VISA "))
+        .then(pl.lit(TransactionType.CARD_PAYMENT))
+        .otherwise(
+            translate_bank_type(pl.col("Transaction Type"), _TYPES, source="ING")
+        )
+    )
     normalized_transactions = select_normalized_columns(
         transactions_from_all_files.lazy_frame,
         posting_date=pl.col("Posting Date"),
@@ -52,6 +79,7 @@ def _normalize_ing_de_checking(
         amount=pl.col("Amount (EUR)"),
         fee=pl.lit(None),
         bank_balance=pl.col("Balance (EUR)"),
+        transaction_type=transaction_type,
         bank_type=pl.col("Transaction Type"),
         counterparty=pl.col("Payer/Payee"),
         description=pl.col("Description"),
@@ -136,17 +164,6 @@ _REQUIRED_COLUMNS = [
     "Betrag",
     *_CURRENCY_COLUMNS,
 ]
-_GERMAN_TO_ENGLISH_TRANSACTION_TYPES = {
-    "Lastschrift": "Direct debit",
-    "Gutschrift": "Credit",
-    "Gutschrift Echtzeitüberweisung": "Instant transfer credit",
-    "Echtzeitüberweisung": "Instant transfer",
-    "Dauerauftrag / Terminueberweisung": "Standing/Scheduled transfer",
-    "Gehalt/Rente": "Salary/Pension",
-    "Bezüge": "Salary/Benefits",
-    "Überweisung": "Transfer",
-    "Entgelt": "Fee",
-}
 
 
 def _build_ing_de_checking_csv_etl(path: Path) -> ETL:
@@ -196,21 +213,8 @@ def _transform_ing_de_checking_csv(
         lazy_frame_without_currencies,
         old_to_new_column_names=_GERMAN_TO_ENGLISH_COLUMN_NAMES,
     )
-    lazy_frame_with_english_transaction_types = (
-        lazy_frame_with_english_column_names.with_columns(
-            validate(
-                pl.col("Transaction Type"),
-                is_problem=~pl.col("Transaction Type").is_in(
-                    list(_GERMAN_TO_ENGLISH_TRANSACTION_TYPES), nulls_equal=True
-                ),
-                message="[ING] unknown Transaction Type",
-                category=UnknownType,
-                details=["Transaction Type"],
-            ).replace(_GERMAN_TO_ENGLISH_TRANSACTION_TYPES)
-        )
-    )
     lazy_frame_with_account = _add_new_ing_de_account_column_from_filename(
-        lazy_frame_with_english_transaction_types,
+        lazy_frame_with_english_column_names,
         source_path=ing_export.annotations["source_path"],
     )
     lazy_frame_with_localized_dates = localize_dates_in_timezone(

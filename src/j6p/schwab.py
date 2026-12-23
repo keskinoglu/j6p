@@ -21,10 +21,14 @@ from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.extractors import csv_reader, json_reader
 from j6p.data_pipeline.loaders import return_only
-from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
+from j6p.normalized_bank import (
+    TransactionType,
+    build_normalized_bank_etl,
+    select_normalized_columns,
+    translate_bank_type,
+)
 from j6p.validation import (
     InvalidDataError,
-    UnknownType,
     stop_if_columns_changed,
     validate,
     warn_about_unused_files,
@@ -49,7 +53,15 @@ def build_normalized_schwab_checking_etl(
     )
 
 
-_KNOWN_TYPES = ["ACH", "ATM", "CREDIT", "DEBIT", "INTADJUST", "TRANSFER", "VISA"]
+_TYPES = {
+    "ACH": TransactionType.BANK_TRANSFER,
+    "ATM": TransactionType.CASH_WITHDRAWAL,
+    "CREDIT": TransactionType.BANK_TRANSFER,
+    "DEBIT": TransactionType.BANK_TRANSFER,
+    "INTADJUST": TransactionType.INTEREST,
+    "TRANSFER": TransactionType.BANK_TRANSFER,
+    "VISA": TransactionType.CARD_PAYMENT,
+}
 
 
 def _normalize_schwab_checking(
@@ -63,9 +75,7 @@ def _normalize_schwab_checking(
         ignore_nulls=True,
     )
     # Statements don't state a type.
-    is_only_in_statement = (
-        pl.col("Type").is_null() & pl.col("Statement Description").is_not_null()
-    )
+    has_statement_text = pl.col("Statement Description").is_not_null()
     normalized_transactions = select_normalized_columns(
         transactions_from_all_files.lazy_frame,
         posting_date=pl.col("Posting Date"),
@@ -76,14 +86,10 @@ def _normalize_schwab_checking(
         - pl.col("Withdrawal (USD)").fill_null(0),
         fee=pl.lit(None),
         bank_balance=pl.col("Balance (USD)"),
-        bank_type=validate(
-            pl.col("Type"),
-            is_problem=~pl.col("Type").is_in(_KNOWN_TYPES, nulls_equal=True)
-            & ~is_only_in_statement,
-            message="[Schwab checking] unknown Type",
-            category=UnknownType,
-            details=["Type"],
+        transaction_type=translate_bank_type(
+            pl.col("Type"), _TYPES, source="Schwab", may_be_blank=has_statement_text
         ),
+        bank_type=pl.col("Type"),
         counterparty=description_with_statement_text,
         description=pl.coalesce("Description", "Statement Description"),
     )

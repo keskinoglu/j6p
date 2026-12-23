@@ -55,6 +55,7 @@ def _normalize_citi_checking(
         amount=pl.col("Credit (USD)").fill_null(0) + pl.col("Debit (USD)").fill_null(0),
         fee=pl.lit(None),
         bank_balance=pl.lit(None),
+        transaction_type=pl.lit(None),
         bank_type=pl.lit(None),
         counterparty=pl.col("Description"),
         description=pl.col("Description"),

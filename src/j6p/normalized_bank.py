@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from enum import StrEnum
 from pathlib import Path
 
 import polars as pl
@@ -7,7 +8,13 @@ from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor, Loader, Transformer
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
-from j6p.validation import BalanceGap, InvalidDataError, MissingData, validate
+from j6p.validation import (
+    BalanceGap,
+    InvalidDataError,
+    MissingData,
+    UnknownType,
+    validate,
+)
 
 # --- All steps combined ---
 
@@ -46,6 +53,16 @@ def build_normalized_bank_etl(
 # --- Columns every bank has ---
 
 
+class TransactionType(StrEnum):
+    BANK_TRANSFER = "Bank transfer"  # the sender sends it
+    DIRECT_DEBIT = "Direct debit"  # the receiver takes it, with permission
+    CARD_PAYMENT = "Card payment"  # also refunds and disputes
+    CASH_WITHDRAWAL = "Cash withdrawal"
+    INTEREST = "Interest"
+    CURRENCY_CONVERSION = "Currency conversion"
+    FEE = "Fee"
+
+
 def select_normalized_columns(
     transactions: pl.LazyFrame,
     *,
@@ -56,6 +73,7 @@ def select_normalized_columns(
     amount: pl.Expr,
     fee: pl.Expr,
     bank_balance: pl.Expr,
+    transaction_type: pl.Expr,
     bank_type: pl.Expr,
     counterparty: pl.Expr,
     description: pl.Expr,
@@ -74,7 +92,8 @@ def select_normalized_columns(
         amount.cast(pl.Decimal(18, 2)).alias("Amount"),
         fee.cast(pl.Decimal(18, 2)).alias("Fee"),
         bank_balance.cast(pl.Decimal(18, 2)).alias("Balance"),
-        bank_type.cast(pl.String).alias("Type"),
+        transaction_type.cast(pl.String).alias("Type"),
+        bank_type.cast(pl.String).alias("Bank Type"),
         counterparty.alias("Counterparty"),
         description.alias("Description"),
         pl.coalesce(counterparty_currency, currency).alias("Counterparty Currency"),
@@ -82,6 +101,23 @@ def select_normalized_columns(
         .cast(pl.Decimal(18, 2))
         .alias("Counterparty Amount"),
     )
+
+
+def translate_bank_type(
+    bank_type: pl.Expr,
+    translations: Mapping[str, TransactionType],
+    *,
+    source: str,
+    may_be_blank: pl.Expr = pl.lit(False),
+) -> pl.Expr:
+    is_known = bank_type.is_in(list(translations)).fill_null(may_be_blank)
+    return validate(
+        bank_type,
+        is_problem=~is_known,
+        message=f"[{source}] unknown type",
+        category=UnknownType,
+        details=[bank_type.alias("Bank Type")],
+    ).replace(translations)
 
 
 # --- Balances ---
@@ -99,6 +135,7 @@ _COLUMNS_LEFT_TO_RIGHT = [
     "Balance",
     "Balance Source",
     "Type",
+    "Bank Type",
     "Counterparty",
     "Description",
     "Counterparty Currency",
@@ -361,6 +398,7 @@ def _build_adjustments(gaps: pl.LazyFrame) -> pl.LazyFrame:
         ).alias("Balance Source"),
         pl.lit(None, dtype=_MONEY).alias("Fee"),
         pl.lit(None, dtype=pl.String).alias("Type"),
+        pl.lit(None, dtype=pl.String).alias("Bank Type"),
         pl.lit(None, dtype=pl.String).alias("Counterparty"),
         pl.lit(None, dtype=pl.String).alias("Description"),
         pl.lit(None, dtype=pl.String).alias("Counterparty Currency"),
@@ -406,7 +444,7 @@ def _parse_known_balances(known_balances: AnnotatedLazyFrame) -> AnnotatedLazyFr
 
 _WITHDRAWALS_ONLY_PREFIX = "OUT:"
 _DEPOSITS_ONLY_PREFIX = "IN:"
-_TYPES_FOR_OWN_MOVES = {
+_BANK_TYPES_FOR_OWN_MOVES = {
     "Wise": ["CONVERSION", "MONEY_ADDED", "BALANCE_TRANSACTION"],
 }
 
@@ -493,6 +531,6 @@ def _parse_names(internal_counterparties: pl.LazyFrame) -> pl.LazyFrame:
 
 def _is_own_move() -> pl.Expr:
     return pl.any_horizontal(
-        (pl.col("Institution") == institution) & pl.col("Type").is_in(types)
-        for institution, types in _TYPES_FOR_OWN_MOVES.items()
+        (pl.col("Institution") == institution) & pl.col("Bank Type").is_in(types)
+        for institution, types in _BANK_TYPES_FOR_OWN_MOVES.items()
     ).fill_null(False)
