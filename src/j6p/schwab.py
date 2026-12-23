@@ -21,6 +21,7 @@ from j6p.data_pipeline.loaders import return_only
 from j6p.normalized_bank import (
     TransactionType,
     build_normalized_bank_etl,
+    find_type_at_start,
     select_normalized_columns,
     translate_bank_type,
 )
@@ -64,6 +65,20 @@ _TYPES = {
     "TRANSFER": TransactionType.BANK_TRANSFER,
     "VISA": TransactionType.CARD_PAYMENT,
 }
+_STATEMENT_TYPES = {
+    "ATM Withdrawal": TransactionType.CASH_WITHDRAWAL,
+    "Check": TransactionType.BANK_TRANSFER,
+    "Deposit Mobile Banking": TransactionType.DEPOSIT,
+    "Electronic Deposit": TransactionType.BANK_TRANSFER,
+    "Electronic Return Item": TransactionType.BANK_TRANSFER,
+    "Electronic Withdrawal": TransactionType.BANK_TRANSFER,
+    "Funds Transfer": TransactionType.BANK_TRANSFER,
+    "Interest Paid": TransactionType.INTEREST,
+    "Overdraft Transfer": TransactionType.BANK_TRANSFER,
+    "P2P Zelle": TransactionType.BANK_TRANSFER,
+    "Visa Debit Card Point of Sale": TransactionType.CARD_PAYMENT,
+    "Visa Debit Card Purchase": TransactionType.CARD_PAYMENT,
+}
 
 
 def _normalize_schwab_checking(
@@ -76,8 +91,9 @@ def _normalize_schwab_checking(
         separator=" ",
         ignore_nulls=True,
     )
-    # Statements don't state a type.
-    has_statement_text = pl.col("Statement Description").is_not_null()
+    bank_type = pl.coalesce(
+        "Type", find_type_at_start(pl.col("Statement Description"), _STATEMENT_TYPES)
+    )
     normalized_transactions = select_normalized_columns(
         transactions_from_all_files.lazy_frame,
         posting_date=pl.col("Posting Date"),
@@ -89,9 +105,9 @@ def _normalize_schwab_checking(
         fee=pl.lit(None),
         bank_balance=pl.col("Balance (USD)"),
         transaction_type=translate_bank_type(
-            pl.col("Type"), _TYPES, source="Schwab", may_be_blank=has_statement_text
+            bank_type, _TYPES | _STATEMENT_TYPES, source="Schwab"
         ),
-        bank_type=pl.col("Type"),
+        bank_type=bank_type,
         counterparty=description_with_statement_text,
         description=pl.coalesce("Description", "Statement Description"),
     )

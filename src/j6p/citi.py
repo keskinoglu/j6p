@@ -18,6 +18,7 @@ from j6p.data_pipeline.loaders import return_only
 from j6p.normalized_bank import (
     TransactionType,
     build_normalized_bank_etl,
+    find_type_at_start,
     select_normalized_columns,
     translate_bank_type,
 )
@@ -64,9 +65,8 @@ def _normalize_citi_checking(
 ) -> AnnotatedLazyFrame:
     description = pl.coalesce("Description", "Statement Description")
     # "PHONE COMPANY : ACH Electronic Debit" or "ACH Electronic Debit PHONE COMPANY"
-    text_with_type = pl.coalesce(description.str.extract(r" : (.*)$"), description)
-    bank_type = pl.coalesce(
-        text_with_type.str.extract(rf"^({'|'.join(_TYPES)})\b"), text_with_type
+    bank_type = find_type_at_start(
+        pl.coalesce(description.str.extract(r" : (.*)$"), description), _TYPES
     )
     normalized_transactions = select_normalized_columns(
         transactions_from_all_files.lazy_frame,

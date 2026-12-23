@@ -104,17 +104,22 @@ def select_normalized_columns(
     )
 
 
+def find_type_at_start(
+    text: pl.Expr, translations: Mapping[str, TransactionType]
+) -> pl.Expr:
+    # Without a known type, the whole text is kept, so it is reported as unknown.
+    return pl.coalesce(text.str.extract(rf"^({'|'.join(translations)})\b"), text)
+
+
 def translate_bank_type(
     bank_type: pl.Expr,
     translations: Mapping[str, TransactionType],
     *,
     source: str,
-    may_be_blank: pl.Expr = pl.lit(False),
 ) -> pl.Expr:
-    is_known = bank_type.is_in(list(translations)).fill_null(may_be_blank)
     return validate(
         bank_type,
-        is_problem=~is_known,
+        is_problem=~bank_type.is_in(list(translations), nulls_equal=True),
         message=f"[{source}] unknown type",
         category=UnknownType,
         details=[bank_type.alias("Bank Type")],
