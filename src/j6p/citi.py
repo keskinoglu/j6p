@@ -16,6 +16,7 @@ from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
 from j6p.normalized_bank import build_normalized_bank_etl, select_normalized_columns
+from j6p.pdf_statements import TableLayout, build_pdf_statement_reader
 from j6p.validation import (
     InvalidDataError,
     stop_if_columns_changed,
@@ -45,6 +46,7 @@ def build_normalized_citi_checking_etl(
 def _normalize_citi_checking(
     transactions_from_all_files: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
+    description = pl.coalesce("Description", "Statement Description")
     normalized_transactions = select_normalized_columns(
         transactions_from_all_files.lazy_frame,
         posting_date=pl.col("Posting Date"),
@@ -54,11 +56,11 @@ def _normalize_citi_checking(
         # Citi already writes debits as negative amounts.
         amount=pl.col("Credit (USD)").fill_null(0) + pl.col("Debit (USD)").fill_null(0),
         fee=pl.lit(None),
-        bank_balance=pl.lit(None),
+        bank_balance=pl.col("Balance (USD)"),
         transaction_type=pl.lit(None),
         bank_type=pl.lit(None),
-        counterparty=pl.col("Description"),
-        description=pl.col("Description"),
+        counterparty=description,
+        description=description,
     )
     return AnnotatedLazyFrame(
         lazy_frame=normalized_transactions,
@@ -72,7 +74,6 @@ def _normalize_citi_checking(
 _COLUMNS_IDENTIFYING_A_TRANSACTION = [
     "Account",
     "Posting Date",
-    "Description",
     "Debit (USD)",
     "Credit (USD)",
 ]
@@ -83,19 +84,29 @@ _CHECKING_SCHEMA = pl.Schema(
         "Description": pl.String,
         "Debit (USD)": pl.Decimal(18, 2),
         "Credit (USD)": pl.Decimal(18, 2),
+        "Balance (USD)": pl.Decimal(18, 2),
+        "Statement Description": pl.String,
     }
 )
 
 
 def build_citi_checking_etl(folder: Path, *, loader: Loader) -> ETL:
-    csv_paths = sorted(folder.glob("*.csv", case_sensitive=False))
-    if not csv_paths:
-        raise FileNotFoundError(f"No Citi CSV files in {folder}")
-    warn_about_unused_files(folder, used_paths=csv_paths)
+    csv_paths = sorted(folder.rglob("*.csv", case_sensitive=False))
+    statement_paths = sorted(folder.rglob("*.pdf", case_sensitive=False))
+    if not (csv_paths or statement_paths):
+        raise FileNotFoundError(f"No Citi CSV or PDF files in {folder}")
+    warn_about_unused_files(folder, used_paths=[*csv_paths, *statement_paths])
 
     return ETL(
         extractors={
-            path.name: _build_citi_checking_csv_etl(path) for path in csv_paths
+            **{
+                str(path.relative_to(folder)): _build_citi_checking_csv_etl(path)
+                for path in csv_paths
+            },
+            **{
+                str(path.relative_to(folder)): _build_citi_checking_statement_etl(path)
+                for path in statement_paths
+            },
         },
         transformer=build_duplicate_transactions_merger(
             schema=_CHECKING_SCHEMA,
@@ -181,3 +192,79 @@ def _add_new_citi_account_column_from_filename(
 ) -> pl.LazyFrame:
     account_digits = re.match(r"[A-Z]+_(\d+)_", source_path.name).group(1)
     return lazy_frame.with_columns(pl.lit(f"XXX{account_digits[-3:]}").alias("Account"))
+
+
+# --- PDF statements ---
+
+
+_STATEMENT_LAYOUT = TableLayout(
+    amount_columns=["Amount Subtracted", "Amount Added", "Balance"],
+    date=re.compile(r"\d{2}/\d{2}/\d{2}"),
+    end_of_table=re.compile(r"Total Subtracted/Added"),
+)
+_ACCOUNT_NUMBER = re.compile(r"(?:Checking|Savings) (\d{10})$", re.MULTILINE)
+
+
+def _build_citi_checking_statement_etl(path: Path) -> ETL:
+    return ETL(
+        extractors={
+            "citi_statement": build_pdf_statement_reader(
+                path, _STATEMENT_LAYOUT, find_annotations=_find_account_number
+            )
+        },
+        transformer=_transform_citi_checking_statement,
+        loader=return_only(),
+    )
+
+
+def _find_account_number(document_text: str) -> dict[str, str]:
+    account_numbers = set(_ACCOUNT_NUMBER.findall(document_text))
+    if len(account_numbers) != 1:
+        raise InvalidDataError(
+            f"Citi statement with {len(account_numbers)} accounts instead of 1"
+        )
+    return {"account_number": account_numbers.pop()}
+
+
+def _transform_citi_checking_statement(
+    citi_statement: AnnotatedLazyFrame,
+) -> AnnotatedLazyFrame:
+    account_number = citi_statement.annotations["account_number"]
+    statement_description = pl.concat_str(
+        "Description", "Details", separator=" ", ignore_nulls=True
+    )
+    transactions = citi_statement.lazy_frame.filter(
+        pl.col("Description") != "Opening Balance"
+    ).select(
+        pl.col("Date").alias("Posting Date"),
+        pl.lit(f"XXX{account_number[-3:]}").alias("Account"),
+        statement_description.alias("Statement Description"),
+        # Negative, as in the CSV exports.
+        ("-" + pl.col("Amount Subtracted")).alias("Debit"),
+        pl.col("Amount Added").alias("Credit"),
+        "Balance",
+    )
+    lazy_frame_with_localized_dates = localize_dates_in_timezone(
+        transactions,
+        columns=["Posting Date"],
+        date_format="%m/%d/%y",
+        timezone="America/New_York",
+    )
+    lazy_frame_with_usd_str_to_decimal = convert_usd_string_to_decimal(
+        lazy_frame_with_localized_dates,
+        columns=["Debit", "Credit", "Balance"],
+        total_digits=18,
+        digits_after_decimal_point=2,
+    )
+    lazy_frame_with_positions = number_entries_within_day(
+        lazy_frame_with_usd_str_to_decimal,
+        date_column="Posting Date",
+        newest_first=False,
+    )
+    return AnnotatedLazyFrame(
+        lazy_frame=number_repeated_rows(
+            lazy_frame_with_positions,
+            columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
+        ),
+        annotations=citi_statement.annotations,
+    )
