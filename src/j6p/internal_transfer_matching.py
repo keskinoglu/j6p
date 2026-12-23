@@ -320,8 +320,10 @@ def _choose_pairs(candidates: pl.DataFrame, key: InternalTransferKey) -> pl.Data
     details = [
         pl.col(f"{key.fuzzy}_out").alias(f"{key.fuzzy} out"),
         pl.col("Institution_out").alias("From"),
+        pl.col("Account_out").alias("From Account"),
         pl.col(f"{key.fuzzy}_in").alias(f"{key.fuzzy} in"),
         pl.col("Institution_in").alias("To"),
+        pl.col("Account_in").alias("To Account"),
         *[pl.col(f"{column}_out").alias(column) for column in key.exact],
     ]
     is_pair = validate(
