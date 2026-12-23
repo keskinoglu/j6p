@@ -57,6 +57,8 @@ _TYPES = {
     "Deposit": TransactionType.DEPOSIT,
     "Instant Payment Credit": TransactionType.BANK_TRANSFER,
     "Instant Payment Debit": TransactionType.BANK_TRANSFER,
+    "Zelle Credit": TransactionType.BANK_TRANSFER,
+    "Zelle Debit": TransactionType.BANK_TRANSFER,
 }
 
 
@@ -221,7 +223,10 @@ def _add_new_citi_account_column_from_filename(
 _STATEMENT_LAYOUT = TableLayout(
     amount_columns=["Amount Subtracted", "Amount Added", "Balance"],
     date=re.compile(r"\d{2}/\d{2}/\d{2}"),
-    end_of_table=re.compile(r"Total Subtracted/Added"),
+    # Without transactions, there is no line with totals.
+    end_of_table=re.compile(
+        r"Total Subtracted/Added|\d{2}/\d{2}/\d{2} Closing Balance"
+    ),
 )
 _ACCOUNT_NUMBER = re.compile(r"(?:Checking|Savings) (\d{10})$", re.MULTILINE)
 
