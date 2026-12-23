@@ -62,6 +62,10 @@ def _normalize_schwab_checking(
         separator=" ",
         ignore_nulls=True,
     )
+    # Statements don't state a type.
+    is_only_in_statement = (
+        pl.col("Type").is_null() & pl.col("Statement Description").is_not_null()
+    )
     normalized_transactions = select_normalized_columns(
         transactions_from_all_files.lazy_frame,
         posting_date=pl.col("Posting Date"),
@@ -74,13 +78,14 @@ def _normalize_schwab_checking(
         bank_balance=pl.col("Balance (USD)"),
         bank_type=validate(
             pl.col("Type"),
-            is_problem=~pl.col("Type").is_in(_KNOWN_TYPES, nulls_equal=True),
+            is_problem=~pl.col("Type").is_in(_KNOWN_TYPES, nulls_equal=True)
+            & ~is_only_in_statement,
             message="[Schwab checking] unknown Type",
             category=UnknownType,
             details=["Type"],
         ),
         counterparty=description_with_statement_text,
-        description=pl.col("Description"),
+        description=pl.coalesce("Description", "Statement Description"),
     )
     return AnnotatedLazyFrame(
         lazy_frame=normalized_transactions,

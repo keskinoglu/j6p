@@ -63,6 +63,7 @@ def convert_usd_string_to_decimal(
 ) -> pl.LazyFrame:
     expression_to_strip_usd_formatting = (
         pl.col(*columns)
+        .str.replace(r"^\((.*)\)$", r"-${1}")
         .str.replace_all(",", "", literal=True)
         .str.replace("$", "", literal=True)
         .replace("", None)
