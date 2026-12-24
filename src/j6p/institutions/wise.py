@@ -4,30 +4,30 @@ from pathlib import Path
 
 import polars as pl
 
-from j6p.common_transformations import (
-    build_duplicate_transactions_merger,
-    localize_dates_in_timezone,
-    number_entries_within_day,
-    number_repeated_rows,
-    rename_columns,
+from j6p.bank_normalization import (
+    TransactionType,
+    build_normalized_bank_etl,
+    select_normalized_columns,
+    translate_bank_type,
 )
 from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor, Loader
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
 from j6p.data_pipeline.transformers import stack
-from j6p.normalized_bank import (
-    TransactionType,
-    build_normalized_bank_etl,
-    select_normalized_columns,
-    translate_bank_type,
-)
-from j6p.validation import (
+from j6p.data_pipeline.validation import (
     InvalidDataError,
     SourcesDisagree,
     stop_if_columns_changed,
     validate,
     warn_about_unused_files,
+)
+from j6p.utils.common_transformations import (
+    build_duplicate_transactions_merger,
+    localize_dates_in_timezone,
+    number_entries_within_day,
+    number_repeated_rows,
+    rename_columns,
 )
 
 # --- Normalized: statements and transaction history combined ---

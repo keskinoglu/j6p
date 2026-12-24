@@ -7,12 +7,8 @@ import polars as pl
 from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
-from j6p.validation import (
-    InvalidDataError,
-    LikelyInternalTransfer,
-    ReturnedPayment,
-    validate,
-)
+from j6p.data_pipeline.validation import InvalidDataError, validate
+from j6p.validation_categories import LikelyInternalTransfer, ReturnedPayment
 
 # --- All steps: each skips transactions that an earlier one matched or marked ---
 

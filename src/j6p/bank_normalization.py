@@ -8,13 +8,8 @@ from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor, Loader, Transformer
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
-from j6p.validation import (
-    BalanceGap,
-    InvalidDataError,
-    MissingData,
-    UnknownType,
-    validate,
-)
+from j6p.data_pipeline.validation import InvalidDataError, MissingData, validate
+from j6p.validation_categories import BalanceGap, UnknownType
 
 # --- All steps combined ---
 

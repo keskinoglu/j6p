@@ -5,7 +5,7 @@ import polars.selectors as cs
 
 from j6p.data_pipeline import AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Transformer
-from j6p.validation import SourcesDisagree, validate
+from j6p.data_pipeline.validation import SourcesDisagree, validate
 
 OCCURRENCE_COLUMN = "_occurrence"
 POSITION_IN_DAY_COLUMN = "_position_in_day"

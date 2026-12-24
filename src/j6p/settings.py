@@ -4,14 +4,12 @@ from typing import Literal
 
 import polars as pl
 
-from j6p.validation import (
+from j6p.data_pipeline.validation import MissingData, SourcesDisagree, UnusedFiles
+from j6p.validation_categories import (
     BalanceGap,
     LikelyInternalTransfer,
-    MissingData,
     ReturnedPayment,
-    SourcesDisagree,
     UnknownType,
-    UnusedFiles,
 )
 
 type Action = Literal["error", "warn", "ignore"]

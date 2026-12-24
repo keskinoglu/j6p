@@ -6,8 +6,8 @@ from j6p.data_pipeline import ETL, AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Loader
 from j6p.data_pipeline.loaders import return_only
 from j6p.data_pipeline.transformers import stack
+from j6p.data_pipeline.validation import MissingData, validate
 from j6p.internal_transfer_matching import InternalTransferKey, match_transactions
-from j6p.validation import MissingData, validate
 
 _IS_OUT = pl.col("Amount") < 0
 _INTERNAL_TRANSFER_KEY = InternalTransferKey(

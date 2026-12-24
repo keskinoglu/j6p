@@ -9,7 +9,7 @@ import pymupdf
 
 from j6p.data_pipeline import AnnotatedLazyFrame
 from j6p.data_pipeline.datatypes import Extractor
-from j6p.validation import InvalidDataError
+from j6p.data_pipeline.validation import InvalidDataError
 
 # --- Statement: a table of transactions, one row per date ---
 
