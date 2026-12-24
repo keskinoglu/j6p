@@ -1,3 +1,56 @@
+## v0.3.0 (2026-12-24)
+
+### BREAKING CHANGE
+
+- Core files moved.
+
+### Feat
+
+- **internal_transfer_matching.py**: show both accounts in warnings and errors about unmatched transfers
+- **internal_transfer_matching.py,-ledger.py,-settings.py,-validation.py**: match returend payments and allow manual corrections
+- **schwab.py,-citi.py,-normalized_bank.py**: read the type of schwab transactiosn from statement descriptions
+- **citi.py,-normalized_bank.py**: give citi transactions a type from their description
+- **pdf_statements.py,-citi.py,-schwab.py**: read citi pdf statements with a reader shared with schwab
+- **normalized_bank.py,-banks,-ledger.py**: translate every bank's transaction types to one shared list
+- **normalized_bank.py,-ledger.py,-schwab.py**: compare known balances with calculated ones and warn about unknown counterparties
+- **internal_trasnfer_matching.py,-ledger.py,-wise.py**: pair internal transfers across banks and mark both sides internal
+- **wise.py,-normalized_bank.py**: treat each wise currency as one account and label every balance
+- **wise.py,-common_transformations.py**: let the newest file win and flag statement rows missing from the transaction history
+- **normalized_bank.py**: stop on known balances with missing values or unknown accounts
+- **validation.py,-common_transformations.py,-more**: show which rows and files a problem is in
+- **settings.py,-validation.py,-more**: validate data with a warning system
+- **checks.py,-citi.py,-ing_de.py,-ledger.py,-noramlized_banks.py,-schwab.py,-wise.py**: stop when export columns change
+- **etl.py**: add error handling
+- **wise.py,-normalized_bank.py,-ledger.py**: show newest trasactions first and seperate wise top-ups from direct external paymetns
+- **normalized_bank.py,-wise.py,-schwab.py,-citi.py,-ing_de.py,-ledger.py**: normalize banks with balances and internal transfers
+- **ledger.py**: combine all banks into one ledger and mark internal transfers
+- **schwab.py,-common_transformation.py**: merge multiple schwab sources
+- **schwab.py**: start collecting schwab functionality in its own file
+- **extractors.py,-transformers.py,-pyproject.toml**: add schwab banking pdf statement reader
+- **tools/,-hooks/,-pyproject.toml**: add pdf obfuscation and refactor so re-use the sensitive data detection logic across both the pre-commit hook and obfuscation logic
+
+### Fix
+
+- **citi.py**: stop reading past the closing balance in citi statements without transactions
+- **internal_trasnfer_matching.py,-ledger.py**: stop converted wise top-ups from matching the same transfer twice
+- **common_transformations.py,-schwab.py**: stop schwab statements from failing on bracketed amounts and missing types
+- **extractors.py,-transformers.py**: remove identity() transformer and fix imports
+
+### Refactor
+
+- **src/**: move institutions, utils and generic validation into their own modules
+- **validation,py,-settings.py,-banks**: handle balance gaps as a warning category instead of a per-bank flag
+- **etl.py,-loaders.py,-datatypes.py**: write files as part of the plan so each node is computed only once
+- **schwab.py,-transformers.py,-extractors.py**: move schwab brokerage to the new design and remove old code
+- **schwab.py,-extractors.py,-transformers.py**: remove replaced code
+- **wise.py**: consolidate wise to its own file
+- **ing_de.py**: move ing de specific transformations to its own file
+- **citi.py**: add citi-specific transformations to citi.py
+- **schwab.py,-extractors.py**: move banking csv to schwab-specific file
+- **schwab**: move schwab pdf statement functionality into schwab-specific files
+- **data_pipeline/**: refactor LeafETL and NodeETL to only use ETL
+- **data_pipeline/,-etl.py,-datatypes.py,-extractors.py,-loaders.py,-transformers.py**: move core data processing into a new module data_pipeline
+
 ## v0.2.0 (2026-11-10)
 
 ### Feat
