@@ -35,7 +35,8 @@ select = ["E", "F", "I"]
 name = "cz_conventional_commits"
 tag_format = "v$version"
 version_scheme = "pep440"
-version_provider = "pep621"
+version_provider = "uv"
+major_version_zero = true
 update_changelog_on_bump = true
 
 [tool.pytest.ini_options]
