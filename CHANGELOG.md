@@ -1,3 +1,9 @@
+## v0.4.1 (2026-12-26)
+
+### Fix
+
+- **wise.py**: stop warning about cancelled payments
+
 ## v0.4.0 (2026-12-26)
 
 ### Feat
