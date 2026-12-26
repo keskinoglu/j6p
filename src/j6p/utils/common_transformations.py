@@ -63,7 +63,7 @@ def convert_usd_string_to_decimal(
 ) -> pl.LazyFrame:
     expression_to_strip_usd_formatting = (
         pl.col(*columns)
-        .str.replace(r"^\((.*)\)$", r"-${1}")
+        .str.replace(r"^\((.*)\)$|^(.*)-$", r"-${1}${2}")
         .str.replace_all(",", "", literal=True)
         .str.replace("$", "", literal=True)
         .replace("", None)
@@ -105,6 +105,7 @@ def build_duplicate_transactions_merger(
     columns_to_match: list[str],
     columns_to_sort_by: list[str],
     date_column: str,
+    balance_column: str | None = None,
 ) -> Transformer:
     columns_to_compare = [name for name in schema if name not in columns_to_match]
     # TODO: consider a more robust approach.
@@ -114,6 +115,12 @@ def build_duplicate_transactions_merger(
         for name in columns_to_match
         if name != "Account" and not schema[name].is_decimal()
     ]
+
+    file_has_balances = (
+        pl.col(balance_column).is_not_null().any().over("_file")
+        if balance_column
+        else pl.lit(True)
+    )
 
     def transformer(**files: AnnotatedLazyFrame) -> AnnotatedLazyFrame:
         no_transactions = pl.LazyFrame(
@@ -139,9 +146,12 @@ def build_duplicate_transactions_merger(
         )
         # The file with the newest transaction wins when duplicates disagree.
         merged_transactions = (
-            stacked_transactions.sort(
-                "_file_ends", descending=True, nulls_last=True, maintain_order=True
+            stacked_transactions.with_columns(
+                pl.when(file_has_balances)
+                .then(POSITION_IN_DAY_COLUMN)
+                .alias("_proven_position")
             )
+            .sort("_file_ends", descending=True, nulls_last=True, maintain_order=True)
             .group_by(*columns_to_match, OCCURRENCE_COLUMN)
             .agg(
                 pl.all().drop_nulls().first(),
@@ -171,8 +181,11 @@ def build_duplicate_transactions_merger(
                 for name in columns_to_compare
             )
             .drop(cs.ends_with("_differs", "_values"), "_file", "_files", "_file_ends")
-            .sort(*columns_to_sort_by, POSITION_IN_DAY_COLUMN)
-            .drop(POSITION_IN_DAY_COLUMN, OCCURRENCE_COLUMN)
+            .sort(
+                *columns_to_sort_by,
+                pl.coalesce("_proven_position", POSITION_IN_DAY_COLUMN),
+            )
+            .drop("_proven_position", POSITION_IN_DAY_COLUMN, OCCURRENCE_COLUMN)
         )
         return AnnotatedLazyFrame(
             lazy_frame=reorder_columns(

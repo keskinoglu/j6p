@@ -59,7 +59,7 @@ def validate(
 
 def _format_table(problems: pl.DataFrame) -> str:
     with pl.Config(
-        tbl_rows=4,
+        tbl_rows=10,
         tbl_hide_dataframe_shape=True,
         tbl_hide_column_data_types=True,
         fmt_str_lengths=200,

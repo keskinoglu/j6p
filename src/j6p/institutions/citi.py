@@ -1,4 +1,5 @@
 import re
+from datetime import datetime
 from pathlib import Path
 
 import polars as pl
@@ -28,7 +29,12 @@ from j6p.utils.common_transformations import (
     number_repeated_rows,
     rename_columns,
 )
-from j6p.utils.pdf_statements import TableLayout, build_pdf_statement_reader
+from j6p.utils.pdf_statements import (
+    TableLayout,
+    add_year_from_statement_period,
+    build_pdf_statement_reader,
+    find_first_match,
+)
 
 # --- Checking: normalized ---
 
@@ -53,10 +59,15 @@ _TYPES = {
     "ACH Electronic Credit": TransactionType.BANK_TRANSFER,
     "ACH Electronic Debit": TransactionType.DIRECT_DEBIT,
     "Bill Payment": TransactionType.BANK_TRANSFER,
+    "Cash Withdrawal": TransactionType.CASH_WITHDRAWAL,
+    "Check": TransactionType.BANK_TRANSFER,
     "Citibank Global Transfer": TransactionType.BANK_TRANSFER,
     "Deposit": TransactionType.DEPOSIT,
     "Instant Payment Credit": TransactionType.BANK_TRANSFER,
     "Instant Payment Debit": TransactionType.BANK_TRANSFER,
+    "Mobile Deposit": TransactionType.DEPOSIT,
+    "Outgoing Intl Wire Transfer": TransactionType.BANK_TRANSFER,
+    "Returned Insufficient Funds": TransactionType.BANK_TRANSFER,
     "Zelle Credit": TransactionType.BANK_TRANSFER,
     "Zelle Debit": TransactionType.BANK_TRANSFER,
 }
@@ -136,6 +147,7 @@ def build_citi_checking_etl(folder: Path, *, loader: Loader) -> ETL:
             columns_to_match=_COLUMNS_IDENTIFYING_A_TRANSACTION,
             columns_to_sort_by=["Account", "Posting Date"],
             date_column="Posting Date",
+            balance_column="Balance (USD)",
         ),
         loader=loader,
     )
@@ -222,20 +234,27 @@ def _add_new_citi_account_column_from_filename(
 
 _STATEMENT_LAYOUT = TableLayout(
     amount_columns=["Amount Subtracted", "Amount Added", "Balance"],
-    date=re.compile(r"\d{2}/\d{2}/\d{2}"),
+    # Older statements have dates without a year.
+    date=re.compile(r"\d{2}/\d{2}(?:/\d{2})?"),
     # Without transactions, there is no line with totals.
     end_of_table=re.compile(
         r"Total Subtracted/Added|\d{2}/\d{2}/\d{2} Closing Balance"
     ),
 )
-_ACCOUNT_NUMBER = re.compile(r"(?:Checking|Savings) (\d{10})$", re.MULTILINE)
+_ACCOUNT_NUMBER = re.compile(
+    r"(?<=Checking )\d{10}$|(?<=Savings )\d{10}$|^\d{10}(?= Beginning Balance)",
+    re.MULTILINE,
+)
+_LAST_DAY = re.compile(r"(?<= - )([A-Z][a-z]{2})[a-z]* (\d{1,2}, \d{4})")
 
 
 def _build_citi_checking_statement_etl(path: Path) -> ETL:
     return ETL(
         extractors={
             "citi_statement": build_pdf_statement_reader(
-                path, _STATEMENT_LAYOUT, find_annotations=_find_account_number
+                path,
+                _STATEMENT_LAYOUT,
+                find_annotations=_find_account_number_and_last_day,
             )
         },
         transformer=_transform_citi_checking_statement,
@@ -243,13 +262,16 @@ def _build_citi_checking_statement_etl(path: Path) -> ETL:
     )
 
 
-def _find_account_number(document_text: str) -> dict[str, str]:
+def _find_account_number_and_last_day(document_text: str) -> dict[str, str]:
     account_numbers = set(_ACCOUNT_NUMBER.findall(document_text))
     if len(account_numbers) != 1:
         raise InvalidDataError(
             f"Citi statement with {len(account_numbers)} accounts instead of 1"
         )
-    return {"account_number": account_numbers.pop()}
+    return {
+        "account_number": account_numbers.pop(),
+        "last_day": " ".join(find_first_match(document_text, _LAST_DAY).groups()),
+    }
 
 
 def _transform_citi_checking_statement(
@@ -259,7 +281,11 @@ def _transform_citi_checking_statement(
     statement_description = pl.concat_str(
         "Description", "Details", separator=" ", ignore_nulls=True
     )
-    transactions = citi_statement.lazy_frame.filter(
+    last_day = datetime.strptime(citi_statement.annotations["last_day"], "%b %d, %Y")
+    lazy_frame_with_years = add_year_from_statement_period(
+        citi_statement.lazy_frame, column="Date", last_day=last_day
+    )
+    transactions = lazy_frame_with_years.filter(
         pl.col("Description") != "Opening Balance"
     ).select(
         pl.col("Date").alias("Posting Date"),
@@ -273,7 +299,7 @@ def _transform_citi_checking_statement(
     lazy_frame_with_localized_dates = localize_dates_in_timezone(
         transactions,
         columns=["Posting Date"],
-        date_format="%m/%d/%y",
+        date_format="%m/%d/%Y",
         timezone="America/New_York",
     )
     lazy_frame_with_usd_str_to_decimal = convert_usd_string_to_decimal(

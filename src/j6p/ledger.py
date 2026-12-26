@@ -23,9 +23,11 @@ _INTERNAL_TRANSFER_KEY = InternalTransferKey(
     fuzzy="Posting Date",
     fuzzy_tolerance=timedelta(days=5),
 )
-_IS_RETURN = (pl.col("Institution") == "Schwab") & (
-    pl.col("Bank Type") == "Electronic Return Item"
-).fill_null(False)
+_IS_RETURN = (
+    pl.col("Bank Type")
+    .is_in(["Electronic Return Item", "Returned Insufficient Funds"])
+    .fill_null(False)
+)
 _COUNTERPARTIES_SAYING_NOTHING = ["Electronic Deposit", "Electronic Withdrawal"]
 
 

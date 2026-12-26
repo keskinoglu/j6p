@@ -1,6 +1,7 @@
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import NamedTuple
 
@@ -60,6 +61,19 @@ def find_first_match(text: str, pattern: re.Pattern) -> re.Match:
     raise ValueError(f"No text matching {pattern.pattern!r}")
 
 
+def add_year_from_statement_period(
+    lazy_frame: pl.LazyFrame, column: str, *, last_day: date
+) -> pl.LazyFrame:
+    month_and_day = pl.col(column).str.slice(0, 5)
+    month = month_and_day.str.slice(0, 2).cast(pl.Int8)
+    # A December-to-January statement covers two years.
+    is_in_previous_year = month > last_day.month
+    year = last_day.year - is_in_previous_year.cast(pl.Int32)
+    return lazy_frame.with_columns(
+        pl.concat_str(month_and_day, year, separator="/").alias(column)
+    )
+
+
 # --- Lines: words that share a baseline ---
 
 
@@ -105,7 +119,8 @@ def _join_words(words: list[_Word]) -> str:
 # --- Rows: lines below the header, amounts assigned to the nearest column ---
 
 
-_AMOUNT = re.compile(r"\(?-?\$?[\d,]+\.\d{2}\)?")
+# Negative: -1.00, (1.00) or 1.00-
+_AMOUNT = re.compile(r"\(?-?\$?[\d,]+\.\d{2}[)-]?")
 
 
 @dataclass
@@ -141,6 +156,11 @@ def _find_table_rows(
                 rows.append(row)
             elif rows:
                 rows[-1].detail_lines.append(text)
+    if rows:
+        # Rows on a page without headers would be missing.
+        raise InvalidDataError(
+            f"no end of the table: no line like {layout.end_of_table.pattern!r}"
+        )
     return rows
 
 

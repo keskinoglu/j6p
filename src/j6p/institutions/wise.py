@@ -53,6 +53,7 @@ _TYPES = {
     "CARD_TRANSACTION": TransactionType.CARD_PAYMENT,
     "DIRECT_DEBIT_TRANSACTION": TransactionType.DIRECT_DEBIT,
     "OPERATIONAL_TRANSACTION": TransactionType.CARD_PAYMENT,
+    # TODO: returned payments, wording unknown
 }
 _AMOUNT_WITH_FEE = pl.col("Source Amount (After Fees)") + pl.col(
     "Source Fee Amount"

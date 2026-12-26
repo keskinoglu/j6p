@@ -33,6 +33,7 @@ from j6p.utils.common_transformations import (
 )
 from j6p.utils.pdf_statements import (
     TableLayout,
+    add_year_from_statement_period,
     build_pdf_statement_reader,
     find_first_match,
 )
@@ -522,10 +523,10 @@ def transform_schwab_banking_statement(
 ) -> AnnotatedLazyFrame:
     annotations = schwab_statement.annotations
 
-    lazy_frame_with_years = _add_year_from_statement_period(
+    lazy_frame_with_years = add_year_from_statement_period(
         schwab_statement.lazy_frame,
         column="Date",
-        statement_period=annotations["statement_period"],
+        last_day=_parse_last_day_of_statement_period(annotations["statement_period"]),
     )
     lazy_frame_with_account = _add_new_schwab_account_column_from_account_number(
         lazy_frame_with_years, annotations["account_number"]
@@ -553,40 +554,12 @@ def transform_schwab_banking_statement(
     return transformed_annotated_lazy_frame
 
 
-def _add_year_from_statement_period(
-    lazy_frame: pl.LazyFrame, column: str, statement_period: str
-) -> pl.LazyFrame:
-    first_day, last_day = _parse_first_and_last_day_of_statement_period(
-        statement_period
-    )
-    month = pl.col(column).str.slice(0, 2).cast(pl.Int8)
-    # A December-to-January statement covers two years.
-    year = (
-        pl.when(month <= last_day.month)
-        .then(pl.lit(last_day.year))
-        .otherwise(pl.lit(first_day.year))
-    )
-    date_with_year = pl.concat_str([pl.col(column), pl.lit("/"), year.cast(pl.String)])
-    return lazy_frame.with_columns(date_with_year.alias(column))
-
-
-def _parse_first_and_last_day_of_statement_period(
-    statement_period: str,
-) -> tuple[date, date]:
-    if " to " in statement_period:
-        first_day, last_day = statement_period.split(" to ")
-        return _parse_month_day_year(first_day), _parse_month_day_year(last_day)
-    month, first, last, year = re.fullmatch(
-        r"(\w+) (\d+)-(\d+), (\d{4})", statement_period
+def _parse_last_day_of_statement_period(statement_period: str) -> date:
+    # "January 1 to January 31, 2025" or "January 1-31, 2025"
+    month, day_and_year = re.search(
+        r"(\w+) (?:\d+-)?(\d+, \d{4})$", statement_period
     ).groups()
-    return (
-        _parse_month_day_year(f"{month} {first}, {year}"),
-        _parse_month_day_year(f"{month} {last}, {year}"),
-    )
-
-
-def _parse_month_day_year(text: str) -> date:
-    return datetime.strptime(text, "%B %d, %Y").date()
+    return datetime.strptime(f"{month} {day_and_year}", "%B %d, %Y").date()
 
 
 def _add_new_schwab_account_column_from_account_number(

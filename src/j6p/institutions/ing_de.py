@@ -53,6 +53,7 @@ _TYPES = {
     "Gutschrift Echtzeitüberweisung": TransactionType.BANK_TRANSFER,
     "Lastschrift": TransactionType.DIRECT_DEBIT,
     "Überweisung": TransactionType.BANK_TRANSFER,
+    # TODO: returned payments, wording unknown
 }
 
 
