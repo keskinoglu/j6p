@@ -148,6 +148,7 @@ def _compare_with_transaction_history(
         .unique()
     )
     is_found = pl.any_horizontal("_found_by_id", "_found_by_second").fill_null(False)
+    is_cancelled = pl.col("Amount").sum().over("TransferWise ID", "Currency") == 0
     return (
         statements.join(ids, on="TransferWise ID", how="left", maintain_order="left")
         .join(
@@ -160,7 +161,7 @@ def _compare_with_transaction_history(
         .with_columns(
             validate(
                 pl.col("Date Time"),
-                is_problem=~is_found,
+                is_problem=~(is_found | is_cancelled),
                 message="[Wise] statement rows not in transaction history; "
                 "direct payments may be missing",
                 category=SourcesDisagree,
