@@ -1,3 +1,9 @@
+## v0.4.0 (2026-12-26)
+
+### Feat
+
+- **ing_de.py,-pdf_statements.py**: read ing_de statements
+
 ## v0.3.1 (2026-12-26)
 
 ### Fix
