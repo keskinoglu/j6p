@@ -1,3 +1,9 @@
+## v0.3.1 (2026-12-26)
+
+### Fix
+
+- **citi.py,-schwab.py,-pdf_statements.py,-common_transformations.py,-ledger.py**: read older citi statements and stop false balance gaps
+
 ## v0.3.0 (2026-12-24)
 
 ### BREAKING CHANGE
