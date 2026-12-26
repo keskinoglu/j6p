@@ -21,6 +21,10 @@ class TableLayout:
     date: re.Pattern
     end_of_table: re.Pattern
     end_of_page: re.Pattern | None = None
+    ignored_lines: re.Pattern | None = None
+    description_column: str = "Description"
+    # Negative: -1.00, (1.00) or 1.00-
+    amount: re.Pattern = re.compile(r"\(?-?\$?[\d,]+\.\d{2}[)-]?")
 
 
 def build_pdf_statement_reader(
@@ -36,7 +40,7 @@ def build_pdf_statement_reader(
         if not rows:
             raise InvalidDataError(
                 f"[{path.name}] no rows below the headers "
-                f"Description, {', '.join(layout.amount_columns)}"
+                f"{layout.description_column}, {', '.join(layout.amount_columns)}"
             )
         document_text = "\n".join(
             _join_words(line) for lines in lines_per_page for line in lines
@@ -119,10 +123,6 @@ def _join_words(words: list[_Word]) -> str:
 # --- Rows: lines below the header, amounts assigned to the nearest column ---
 
 
-# Negative: -1.00, (1.00) or 1.00-
-_AMOUNT = re.compile(r"\(?-?\$?[\d,]+\.\d{2}[)-]?")
-
-
 @dataclass
 class _Row:
     date: str
@@ -152,6 +152,8 @@ def _find_table_rows(
                 return rows
             if layout.end_of_page and layout.end_of_page.match(text):
                 break
+            if layout.ignored_lines and layout.ignored_lines.match(text):
+                continue
             if row := _parse_row_if_starts_with_date(line, amount_columns, layout):
                 rows.append(row)
             elif rows:
@@ -168,7 +170,7 @@ def _find_amount_columns_if_header(
     line: _Line, layout: TableLayout
 ) -> _AmountColumns | None:
     headers = [_find_words(line, name) for name in layout.amount_columns]
-    if not _find_words(line, "Description") or not all(headers):
+    if not _find_words(line, layout.description_column) or not all(headers):
         return None
     return _AmountColumns(
         left_edge=min(words[0].x0 for words in headers),
@@ -194,10 +196,10 @@ def _parse_row_if_starts_with_date(
     amounts = [
         word
         for word in line
-        if _AMOUNT.fullmatch(word.text) and word.x1 > amount_columns.left_edge
+        if layout.amount.fullmatch(word.text) and word.x1 > amount_columns.left_edge
     ]
     text_words = [word for word in line if word not in amounts]
-    if not text_words or not layout.date.fullmatch(text_words[0].text):
+    if not (amounts and text_words and layout.date.fullmatch(text_words[0].text)):
         return None
     return _Row(
         date=text_words[0].text,
