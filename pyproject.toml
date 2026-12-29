@@ -1,7 +1,7 @@
 [project]
 name = "j6p"
 version = "0.4.1"
-description = "Add your description here"
+description = "Polars-based financial analysis"
 readme = "README.md"
 requires-python = ">=3.14"
 license = "GPL-3.0-only"

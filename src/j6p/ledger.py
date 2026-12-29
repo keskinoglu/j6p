@@ -33,19 +33,24 @@ _COUNTERPARTIES_SAYING_NOTHING = ["Electronic Deposit", "Electronic Withdrawal"]
 
 def build_ledger_etl(
     *,
-    normalized_schwab_checking: ETL,
-    normalized_citi_checking: ETL,
-    normalized_ing_de_checking: ETL,
-    normalized_wise: ETL,
+    normalized_schwab_checking: ETL | None,
+    normalized_citi_checking: ETL | None,
+    normalized_ing_de_checking: ETL | None,
+    normalized_wise: ETL | None,
     manual_corrections: ETL,
     loader: Loader,
 ) -> ETL:
+    normalized_banks = {
+        "Schwab": normalized_schwab_checking,
+        "Citi": normalized_citi_checking,
+        "ING": normalized_ing_de_checking,
+        "Wise": normalized_wise,
+    }
     ledger_entries = ETL(
         extractors={
-            "Schwab": _build_ledger_entries_etl(normalized_schwab_checking),
-            "Citi": _build_ledger_entries_etl(normalized_citi_checking),
-            "ING": _build_ledger_entries_etl(normalized_ing_de_checking),
-            "Wise": _build_ledger_entries_etl(normalized_wise),
+            name: _build_ledger_entries_etl(normalized_bank)
+            for name, normalized_bank in normalized_banks.items()
+            if normalized_bank is not None
         },
         transformer=stack(),
         loader=return_only(),
