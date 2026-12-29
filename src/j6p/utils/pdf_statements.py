@@ -95,9 +95,10 @@ _Line = list[_Word]
 def _group_words_into_lines(page: pymupdf.Page) -> list[_Line]:
     # Words can be stored in any order in a PDF, and sideways, so lines are rebuilt
     # from positions.
+    rotation = page.rotation_matrix  # slow, so only once per page
     words = sorted(
         (
-            _Word(*(pymupdf.Rect(word[:4]) * page.rotation_matrix), word[4])
+            _Word(*(pymupdf.Rect(word[:4]) * rotation), word[4])
             for word in page.get_text("words")
         ),
         key=lambda word: (word.y1, word.x0),
