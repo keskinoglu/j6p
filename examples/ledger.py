@@ -52,19 +52,19 @@ schwab_checking = build_normalized_schwab_checking_etl(
     build_schwab_checking_etl(INPUT_DIR / "schwab/banking", loader=return_only()),
     known_balances=known_balances,
     internal_counterparties=internal_counterparties,
-    loader=xlsx_writer(OUTPUT_DIR / "schwab_normalized.xlsx"),
+    loader=return_only(),  # or xlsx_writer(OUTPUT_DIR / "schwab_normalized.xlsx")
 )
 citi_checking = build_normalized_citi_checking_etl(
     build_citi_checking_etl(INPUT_DIR / "citibank", loader=return_only()),
     known_balances=known_balances,
     internal_counterparties=internal_counterparties,
-    loader=xlsx_writer(OUTPUT_DIR / "citi_normalized.xlsx"),
+    loader=return_only(),  # or xlsx_writer(OUTPUT_DIR / "citi_normalized.xlsx")
 )
 ing_de_checking = build_normalized_ing_de_checking_etl(
     build_ing_de_checking_etl(INPUT_DIR / "ing-de", loader=return_only()),
     known_balances=known_balances,
     internal_counterparties=internal_counterparties,
-    loader=xlsx_writer(OUTPUT_DIR / "ing_de_normalized.xlsx"),
+    loader=return_only(),  # or xlsx_writer(OUTPUT_DIR / "ing_de_normalized.xlsx")
 )
 wise = build_normalized_wise_etl(
     statements=build_wise_statements_etl(INPUT_DIR / "wise", loader=return_only()),
@@ -76,7 +76,7 @@ wise = build_normalized_wise_etl(
     ),
     known_balances=known_balances,
     internal_counterparties=internal_counterparties,
-    loader=xlsx_writer(OUTPUT_DIR / "wise_normalized.xlsx"),
+    loader=return_only(),  # or xlsx_writer(OUTPUT_DIR / "wise_normalized.xlsx")
 )
 
 # Replace the ETL instance with None if no docs from that institution are in INPUT_DIR.
