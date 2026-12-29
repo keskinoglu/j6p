@@ -1,3 +1,19 @@
+## v0.6.0 (2026-12-29)
+
+### BREAKING CHANGE
+
+- Replace internal_counterparties.txt with entities.toml
+
+### Feat
+
+- **entity_matching.py**: suggest entities for names without one
+- **entities.py,-bank_normalization.py,-banks**: name entities in one file
+- **reimbursements.py,-internal_transfer_matching.py**: find and mark reimbursements
+
+### Perf
+
+- **pdf_statements.py**: read the page rotation once per page
+
 ## v0.5.0 (2026-12-29)
 
 ### Feat
