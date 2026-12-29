@@ -1,3 +1,9 @@
+## v0.5.0 (2026-12-29)
+
+### Feat
+
+- **ledger.py**: allow leaving out banks
+
 ## v0.4.1 (2026-12-26)
 
 ### Fix
