@@ -74,8 +74,16 @@ def _parse_manual_corrections(
     manual_corrections: AnnotatedLazyFrame,
 ) -> AnnotatedLazyFrame:
     is_incomplete = pl.any_horizontal(pl.col(_TRANSACTION).is_null())
-    has_match_or_mark = pl.col("Match").is_null() != pl.col("Transfer").is_null()
-    is_known_mark = pl.col("Transfer").is_in(["Internal", "External"]).fill_null(True)
+    is_reimbursed = (pl.col("Transfer") == "Reimbursed").fill_null(False)
+    has_match_or_mark = is_reimbursed | (
+        pl.col("Match").is_null() != pl.col("Transfer").is_null()
+    )
+    is_known_mark = (
+        pl.col("Transfer").is_in(["Internal", "External", "Reimbursed"]).fill_null(True)
+    )
+    has_mark_of_its_pair = pl.col("Match").is_null() | (
+        pl.col("Transfer").n_unique().over("Match") == 1
+    )
     is_in_a_pair = pl.col("Match").is_null() | (pl.len().over("Match") == 2)
     return AnnotatedLazyFrame(
         lazy_frame=manual_corrections.lazy_frame.filter(
@@ -87,10 +95,12 @@ def _parse_manual_corrections(
                 is_problem=is_incomplete
                 | ~has_match_or_mark
                 | ~is_known_mark
-                | ~is_in_a_pair,
+                | ~is_in_a_pair
+                | ~has_mark_of_its_pair,
                 message="[manual_corrections.csv] every line needs a date, "
                 "institution, account and amount, and either a Match number that is "
-                "on exactly two lines, or Internal or External as Transfer",
+                "on exactly two lines, or Internal or External as Transfer; "
+                "Reimbursed can have a Match number too, on both lines",
                 category=InvalidDataError,
                 details=[*_TRANSACTION, "Match", "Transfer"],
             )
@@ -136,7 +146,7 @@ def _apply_manual_corrections(
             category=InvalidDataError,
             details=_TRANSACTION,
         ),
-        pl.when(pl.col("Match").is_null())
+        pl.when(pl.col("_mark").is_not_null())
         .then("_mark")
         .when(pl.any_horizontal(is_transfer))
         .then(pl.lit("Internal"))
