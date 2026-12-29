@@ -78,7 +78,7 @@ def build_normalized_wise_etl(
     statement_periods: ETL,
     transaction_history: ETL,
     known_balances: ETL,
-    internal_counterparties: Extractor,
+    entities: ETL,
     loader: Loader,
 ) -> ETL:
     return build_normalized_bank_etl(
@@ -89,7 +89,7 @@ def build_normalized_wise_etl(
         },
         normalizer=_normalize_wise,
         known_balances=known_balances,
-        internal_counterparties=internal_counterparties,
+        entities=entities,
         loader=loader,
     )
 

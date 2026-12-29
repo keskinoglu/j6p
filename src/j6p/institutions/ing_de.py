@@ -36,14 +36,14 @@ def build_normalized_ing_de_checking_etl(
     ing_de_checking: ETL,
     *,
     known_balances: ETL,
-    internal_counterparties: Extractor,
+    entities: ETL,
     loader: Loader,
 ) -> ETL:
     return build_normalized_bank_etl(
         {"transactions_from_all_files": ing_de_checking},
         normalizer=_normalize_ing_de_checking,
         known_balances=known_balances,
-        internal_counterparties=internal_counterparties,
+        entities=entities,
         loader=loader,
     )
 

@@ -45,14 +45,14 @@ def build_normalized_schwab_checking_etl(
     schwab_checking: ETL,
     *,
     known_balances: ETL,
-    internal_counterparties: Extractor,
+    entities: ETL,
     loader: Loader,
 ) -> ETL:
     return build_normalized_bank_etl(
         {"transactions_from_all_files": schwab_checking},
         normalizer=_normalize_schwab_checking,
         known_balances=known_balances,
-        internal_counterparties=internal_counterparties,
+        entities=entities,
         loader=loader,
     )
 

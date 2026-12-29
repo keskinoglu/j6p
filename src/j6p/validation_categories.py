@@ -8,6 +8,11 @@ class BalanceGap(Warning):
     pass
 
 
+class SeveralEntities(Warning):
+    # A counterparty that fits more than one entity.
+    pass
+
+
 class LikelyInternalTransfer(Warning):
     # Two rows that look like one move between own accounts, neither marked Internal.
     pass

@@ -1,0 +1,25 @@
+# An entity is anyone you pay or get paid by, under the one name you choose for it.
+# List how it is written as Counterparty. Upper and lower case are the same.
+#
+# exact: the whole Counterparty. Use this whenever you can; it wins over contains.
+# contains: a part of the Counterparty, for when the rest keeps changing, like dates and
+#   reference numbers. If this fits several entities, j6p warns and chooses none.
+# internal: only for your own accounts and those of household members, one of:
+#   internal = true    every transaction is an Internal transfer
+#   internal = "OUT"   only when money goes out
+#   internal = "IN"    only when money comes in
+#
+# ["City Utilities"]
+# exact = ["City Utilities Ltd", "CITY ENERGY AND WATER"]
+# contains = ["ELECTRONIC DEBIT CITY UTIL"]
+#
+# ["Jane Doe"]
+# exact = ["Jane Doe", "Doe, Jane"]
+# contains = ["EXAMPLE BANK TRANSFER"]
+# internal = true
+#
+# ["Example Payment Service"]
+# exact = ["EXAMPLE PAYMENT SERVICE"]
+# internal = "OUT"
+
+### Fill Below ###

@@ -8,8 +8,8 @@ from dotenv import load_dotenv
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from j6p.bank_normalization import build_known_balances_etl
-from j6p.data_pipeline.extractors import txt_reader
 from j6p.data_pipeline.loaders import return_only, xlsx_writer
+from j6p.entities import build_entities_etl
 from j6p.institutions.citi import (
     build_citi_checking_etl,
     build_normalized_citi_checking_etl,
@@ -41,29 +41,30 @@ Settings(
     polars_engine="in-memory",
     unused_files="ignore",
     unknown_types="error",
+    several_entities="error",
     sources_disagree="warn",
     missing_data="warn",
 ).apply()
 
 known_balances = build_known_balances_etl(INPUT_DIR / "known_balances.csv")
-internal_counterparties = txt_reader(INPUT_DIR / "internal_counterparties.txt")
+entities = build_entities_etl(INPUT_DIR / "entities.toml")
 
 schwab_checking = build_normalized_schwab_checking_etl(
     build_schwab_checking_etl(INPUT_DIR / "schwab/banking", loader=return_only()),
     known_balances=known_balances,
-    internal_counterparties=internal_counterparties,
+    entities=entities,
     loader=return_only(),  # or xlsx_writer(OUTPUT_DIR / "schwab_normalized.xlsx")
 )
 citi_checking = build_normalized_citi_checking_etl(
     build_citi_checking_etl(INPUT_DIR / "citibank", loader=return_only()),
     known_balances=known_balances,
-    internal_counterparties=internal_counterparties,
+    entities=entities,
     loader=return_only(),  # or xlsx_writer(OUTPUT_DIR / "citi_normalized.xlsx")
 )
 ing_de_checking = build_normalized_ing_de_checking_etl(
     build_ing_de_checking_etl(INPUT_DIR / "ing-de", loader=return_only()),
     known_balances=known_balances,
-    internal_counterparties=internal_counterparties,
+    entities=entities,
     loader=return_only(),  # or xlsx_writer(OUTPUT_DIR / "ing_de_normalized.xlsx")
 )
 wise = build_normalized_wise_etl(
@@ -75,7 +76,7 @@ wise = build_normalized_wise_etl(
         INPUT_DIR / "wise", loader=return_only()
     ),
     known_balances=known_balances,
-    internal_counterparties=internal_counterparties,
+    entities=entities,
     loader=return_only(),  # or xlsx_writer(OUTPUT_DIR / "wise_normalized.xlsx")
 )
 

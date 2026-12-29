@@ -9,6 +9,7 @@ from j6p.validation_categories import (
     BalanceGap,
     LikelyInternalTransfer,
     ReturnedPayment,
+    SeveralEntities,
     UnknownType,
 )
 
@@ -26,6 +27,7 @@ class Settings:
     sources_disagree: Action = "warn"
     missing_data: Action = "warn"
     balance_gaps: Action = "warn"
+    several_entities: Action = "warn"
     likely_internal_transfers: Action = "warn"
     returned_payments: Action = "warn"
 
@@ -36,6 +38,7 @@ class Settings:
         warnings.simplefilter(_PYTHON_ACTIONS[self.sources_disagree], SourcesDisagree)
         warnings.simplefilter(_PYTHON_ACTIONS[self.missing_data], MissingData)
         warnings.simplefilter(_PYTHON_ACTIONS[self.balance_gaps], BalanceGap)
+        warnings.simplefilter(_PYTHON_ACTIONS[self.several_entities], SeveralEntities)
         warnings.simplefilter(
             _PYTHON_ACTIONS[self.likely_internal_transfers], LikelyInternalTransfer
         )

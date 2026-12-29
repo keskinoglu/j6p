@@ -9,6 +9,7 @@ from j6p.data_pipeline.datatypes import Extractor, Loader, Transformer
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
 from j6p.data_pipeline.validation import InvalidDataError, MissingData, validate
+from j6p.entities import add_entities
 from j6p.validation_categories import BalanceGap, UnknownType
 
 # --- All steps combined ---
@@ -19,7 +20,7 @@ def build_normalized_bank_etl(
     *,
     normalizer: Transformer,
     known_balances: ETL,
-    internal_counterparties: Extractor,
+    entities: ETL,
     loader: Loader,
 ) -> ETL:
     normalized_transactions = ETL(
@@ -38,9 +39,9 @@ def build_normalized_bank_etl(
     return ETL(
         extractors={
             "transactions_with_balances": transactions_with_balances,
-            "internal_counterparties": internal_counterparties,
+            "entities": entities,
         },
-        transformer=mark_internal_transfers,
+        transformer=add_entities_and_transfers,
         loader=loader,
     )
 
@@ -441,93 +442,34 @@ def _parse_known_balances(known_balances: AnnotatedLazyFrame) -> AnnotatedLazyFr
     )
 
 
-# --- Internal transfers ---
+# --- Entities and internal transfers ---
 
 
-_WITHDRAWALS_ONLY_PREFIX = "OUT:"
-_DEPOSITS_ONLY_PREFIX = "IN:"
 _BANK_TYPES_FOR_OWN_MOVES = {
     "Wise": ["CONVERSION", "MONEY_ADDED", "BALANCE_TRANSACTION"],
 }
 
 
-def mark_internal_transfers(
-    transactions_with_balances: AnnotatedLazyFrame,
-    internal_counterparties: AnnotatedLazyFrame,
+def add_entities_and_transfers(
+    transactions_with_balances: AnnotatedLazyFrame, entities: AnnotatedLazyFrame
 ) -> AnnotatedLazyFrame:
-    numbered_transactions = transactions_with_balances.lazy_frame.with_row_index(
-        "_row"
-    ).cache()
-    transactions_in_list = _select_transactions_with_a_name_in_list(
-        numbered_transactions, _parse_names(internal_counterparties.lazy_frame)
-    )
     transfer = (
         pl.when(pl.col("Balance Source") == _PIPELINE_ADJUSTMENT)
         .then(pl.lit("Adjustment"))
-        .when(_is_own_move() | pl.col("_is_in_list").is_not_null())
+        .when(_is_own_move() | pl.col("_is_internal"))
         .then(pl.lit("Internal"))
     )
-    transactions_with_transfer = (
-        numbered_transactions.join(
-            transactions_in_list, on="_row", how="left", maintain_order="left"
-        )
-        .with_columns(transfer.alias("Transfer"))
-        .drop("_row", "_is_in_list")
-    )
+    transactions_with_transfers = add_entities(
+        transactions_with_balances.lazy_frame.cache(), entities.lazy_frame
+    ).select(*_COLUMNS_LEFT_TO_RIGHT, pl.col("Entity"), transfer.alias("Transfer"))
     return AnnotatedLazyFrame(
-        lazy_frame=transactions_with_transfer,
+        lazy_frame=transactions_with_transfers,
         annotations={
             "children": {
                 "transactions_with_balances": transactions_with_balances.annotations,
-                "internal_counterparties": internal_counterparties.annotations,
+                "entities": entities.annotations,
             }
         },
-    )
-
-
-def _select_transactions_with_a_name_in_list(
-    numbered_transactions: pl.LazyFrame, names: pl.LazyFrame
-) -> pl.LazyFrame:
-    contains_name = (
-        pl.col("Counterparty")
-        .str.to_lowercase()
-        .str.contains(pl.col("_name").str.to_lowercase(), literal=True)
-    )
-    has_right_direction = (
-        pl.when("_is_for_withdrawals")
-        .then(pl.col("Amount") < 0)
-        .when("_is_for_deposits")
-        .then(pl.col("Amount") > 0)
-        .otherwise(True)
-    )
-    return (
-        numbered_transactions.select("_row", "Counterparty", "Amount")
-        .join(names, how="cross")
-        .filter(contains_name & has_right_direction)
-        .select("_row", pl.lit(True).alias("_is_in_list"))
-        .unique("_row")
-    )
-
-
-def _parse_names(internal_counterparties: pl.LazyFrame) -> pl.LazyFrame:
-    line = pl.col("line").str.strip_chars()
-    is_for_withdrawals = line.str.starts_with(_WITHDRAWALS_ONLY_PREFIX)
-    is_for_deposits = line.str.starts_with(_DEPOSITS_ONLY_PREFIX)
-    name = (
-        pl.when(is_for_withdrawals)
-        .then(line.str.strip_prefix(_WITHDRAWALS_ONLY_PREFIX))
-        .when(is_for_deposits)
-        .then(line.str.strip_prefix(_DEPOSITS_ONLY_PREFIX))
-        .otherwise(line)
-        .str.strip_chars()
-    )
-    # An empty name would match every transaction.
-    return internal_counterparties.filter(
-        (name != "") & ~line.str.starts_with("#")
-    ).select(
-        name.alias("_name"),
-        is_for_withdrawals.alias("_is_for_withdrawals"),
-        is_for_deposits.alias("_is_for_deposits"),
     )
 
 

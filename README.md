@@ -57,8 +57,8 @@ flowchart LR
     merge -.-> merged_file[(ing_de_checking.xlsx)]
     normalize --> balances[Check balances]
     known[/known_balances.csv/] --> balances
-    balances --> internal[Mark internal transfers]
-    names[/internal_counterparties.txt/] --> internal
+    balances --> internal[Name entities and<br>mark internal transfers]
+    names[/entities.toml/] --> internal
     internal -.-> normalized_file[(ing_de_normalized.xlsx)]
     internal --> match[Match transfers<br>between institutions]
     others[Other institutions,<br>with similar steps] --> match
@@ -87,7 +87,7 @@ flowchart LR
 
 | File | Purpose |
 |---|---|
-| `internal_counterparties.txt` | Senders and receivers, as named by your institutions, that count as internal: your other accounts, those of a spouse, etc. |
+| `entities.toml` | One name for each sender or receiver, however your institutions write it. Mark the internal ones here: your other accounts, those of a spouse, etc. |
 | `known_balances.csv` | Balances to add by hand, for when no document provides one. Some transaction histories don't. |
 | `manual_corrections.csv` | Manual overrides, and answers for cases j6p can't resolve by itself. |
 

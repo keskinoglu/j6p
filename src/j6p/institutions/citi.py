@@ -12,7 +12,7 @@ from j6p.bank_normalization import (
     translate_bank_type,
 )
 from j6p.data_pipeline import ETL, AnnotatedLazyFrame
-from j6p.data_pipeline.datatypes import Extractor, Loader
+from j6p.data_pipeline.datatypes import Loader
 from j6p.data_pipeline.extractors import csv_reader
 from j6p.data_pipeline.loaders import return_only
 from j6p.data_pipeline.validation import (
@@ -43,14 +43,14 @@ def build_normalized_citi_checking_etl(
     citi_checking: ETL,
     *,
     known_balances: ETL,
-    internal_counterparties: Extractor,
+    entities: ETL,
     loader: Loader,
 ) -> ETL:
     return build_normalized_bank_etl(
         {"transactions_from_all_files": citi_checking},
         normalizer=_normalize_citi_checking,
         known_balances=known_balances,
-        internal_counterparties=internal_counterparties,
+        entities=entities,
         loader=loader,
     )
 
